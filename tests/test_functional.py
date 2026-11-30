@@ -753,6 +753,37 @@ class TestQuantize4BitFunctional:
         assert dq.dtype == dtype
         assert dq.numel() == 2**31 - 1
 
+    @pytest.mark.parametrize("device", get_available_devices())
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16], ids=describe_dtype)
+    @pytest.mark.parametrize("quant_type", ["fp4", "nf4"])
+    @pytest.mark.parametrize("compress_statistics", TRUE_FALSE, ids=id_formatter("nested"))
+    def test_empty_tensor_quant_dequant(self, device, dtype, quant_type, compress_statistics):
+        A = torch.empty((0, 4096), device=device, dtype=dtype)
+
+        qa_8, state_8 = F.quantize_blockwise(A, nested=compress_statistics)
+        assert qa_8.shape == A.shape
+        assert qa_8.dtype == torch.uint8
+        dq_8 = F.dequantize_blockwise(qa_8, state_8)
+        assert dq_8.shape == A.shape
+        assert dq_8.dtype == dtype
+
+        qa_4, state_4 = F.quantize_4bit(A, quant_type=quant_type, compress_statistics=compress_statistics)
+        assert qa_4.shape == (0, 1)
+        assert qa_4.dtype == torch.uint8
+        dq_4 = F.dequantize_4bit(qa_4, state_4)
+        assert dq_4.shape == A.shape
+        assert dq_4.dtype == dtype
+
+        param = bnb.nn.Params4bit(
+            torch.empty((0, 4096), dtype=dtype),
+            requires_grad=False,
+            quant_type=quant_type,
+            compress_statistics=compress_statistics,
+        )
+        param = param.to(device)
+        assert param.bnb_quantized
+        assert param.shape == (0, 1)
+
     # @pytest.mark.parametrize("quant_type", ['fp4', 'nf4'])
     @pytest.mark.parametrize("quant_type", ["nf4"])
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")

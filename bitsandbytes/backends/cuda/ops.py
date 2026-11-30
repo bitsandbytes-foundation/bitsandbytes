@@ -327,6 +327,9 @@ def _(A: torch.Tensor, code: torch.Tensor, blocksize: int) -> tuple[torch.Tensor
     else:
         raise ValueError(f"Blockwise quantization only supports 16/32-bit floats, but got {A.dtype}")
 
+    if n == 0:
+        return out, absmax
+
     with _cuda_device_of(A):
         fn(
             code.data_ptr(),
@@ -377,6 +380,9 @@ def _dequantize_blockwise_impl(
     else:
         raise ValueError(f"Blockwise dequantization only supports 16/32-bit floats, but got {dtype}")
 
+    if A.numel() == 0:
+        return
+
     with _cuda_device_of(A):
         fn(
             code.data_ptr(),
@@ -414,6 +420,9 @@ def _(
             fn = lib.cquantize_blockwise_fp32_fp4
         else:
             fn = lib.cquantize_blockwise_fp32_nf4
+
+    if n == 0:
+        return out, absmax
 
     with _cuda_device_of(A):
         fn(
@@ -486,6 +495,9 @@ def _dequantize_4bit_impl(
             fn = lib.cdequantize_blockwise_fp32_nf4
     else:
         raise ValueError(f"Blockwise 4bit dequantization only supports 16/32-bit floats, but got {dtype}")
+
+    if out.numel() == 0:
+        return
 
     with _cuda_device_of(A):
         fn(
