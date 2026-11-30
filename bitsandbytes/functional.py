@@ -938,7 +938,7 @@ def quantize_4bit(
     code = get_4bit_type(quant_type, device=A.device)
 
     if compress_statistics:
-        offset = _absmax.mean()
+        offset = _absmax.mean() if _absmax.numel() > 0 else torch.zeros((), device=A.device, dtype=torch.float32)
         qabsmax, state2 = quantize_blockwise(_absmax - offset, blocksize=256)
         del _absmax
         state = QuantState(

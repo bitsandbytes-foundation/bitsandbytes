@@ -133,6 +133,25 @@ class TestInt8BlockwiseQuantOps:
 
         opcheck(torch.ops.bitsandbytes.dequantize_blockwise.default, (A, absmax, code, blocksize, dtype))
 
+    @pytest.mark.parametrize("device", get_available_devices())
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=id_formatter("dtype"))
+    @pytest.mark.parametrize("blocksize", [64, 256])
+    def test_quantize_dequantize_blockwise_empty(self, device, dtype, blocksize):
+        code = bitsandbytes.functional.create_dynamic_map().to(device, dtype=torch.float32)
+        A = torch.empty((0, blocksize), dtype=dtype, device=device)
+
+        q, absmax = torch.ops.bitsandbytes.quantize_blockwise(A, code, blocksize)
+        assert q.shape == A.shape
+        assert q.dtype == torch.uint8
+        assert absmax.shape == (0,)
+        assert absmax.dtype == torch.float32
+        opcheck(torch.ops.bitsandbytes.quantize_blockwise, (A, code, blocksize))
+
+        dq = torch.ops.bitsandbytes.dequantize_blockwise.default(q, absmax, code, blocksize, dtype)
+        assert dq.shape == A.shape
+        assert dq.dtype == dtype
+        opcheck(torch.ops.bitsandbytes.dequantize_blockwise.default, (q, absmax, code, blocksize, dtype))
+
 
 class Test4bitBlockwiseQuantOps:
     @pytest.mark.parametrize("device", get_available_devices())
@@ -217,6 +236,34 @@ class Test4bitBlockwiseQuantOps:
         opcheck(
             torch.ops.bitsandbytes.dequantize_4bit.default,
             (A, absmax, blocksize, quant_type, shape, dtype),
+        )
+
+    @pytest.mark.parametrize("device", get_available_devices())
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=id_formatter("dtype"))
+    @pytest.mark.parametrize("quant_type", ["fp4", "nf4"])
+    @pytest.mark.parametrize("compress_statistics", TRUE_FALSE)
+    def test_quantize_dequantize_4bit_empty(self, device, dtype, quant_type, compress_statistics):
+        shape = (0, 64)
+        A = torch.empty(shape, dtype=dtype, device=device)
+
+        packed, state = bitsandbytes.functional.quantize_4bit(
+            A,
+            blocksize=64,
+            compress_statistics=compress_statistics,
+            quant_type=quant_type,
+        )
+        assert packed.shape == (0, 1)
+        if compress_statistics:
+            assert torch.isfinite(state.offset)
+
+        out = bitsandbytes.functional.dequantize_4bit(packed, quant_state=state)
+        assert out.shape == shape
+        assert out.dtype == dtype
+
+        opcheck(torch.ops.bitsandbytes.quantize_4bit.default, (A, 64, quant_type, torch.uint8))
+        opcheck(
+            torch.ops.bitsandbytes.dequantize_4bit.default,
+            (packed, torch.empty((0,), dtype=torch.float32, device=device), 64, quant_type, shape, dtype),
         )
 
     @pytest.mark.parametrize("device", get_available_devices())

@@ -327,15 +327,16 @@ def _(A: torch.Tensor, code: torch.Tensor, blocksize: int) -> tuple[torch.Tensor
     else:
         raise ValueError(f"Blockwise quantization only supports 16/32-bit floats, but got {A.dtype}")
 
-    with _cuda_device_of(A):
-        fn(
-            code.data_ptr(),
-            A.data_ptr(),
-            absmax.data_ptr(),
-            out.data_ptr(),
-            blocksize,
-            n,
-        )
+    if n > 0:
+        with _cuda_device_of(A):
+            fn(
+                code.data_ptr(),
+                A.data_ptr(),
+                absmax.data_ptr(),
+                out.data_ptr(),
+                blocksize,
+                n,
+            )
 
     return out, absmax
 
@@ -377,16 +378,17 @@ def _dequantize_blockwise_impl(
     else:
         raise ValueError(f"Blockwise dequantization only supports 16/32-bit floats, but got {dtype}")
 
-    with _cuda_device_of(A):
-        fn(
-            code.data_ptr(),
-            A.data_ptr(),
-            absmax.data_ptr(),
-            out.data_ptr(),
-            blocksize,
-            A.numel(),
-            _get_raw_stream(A.device.index),
-        )
+    if A.numel() > 0:
+        with _cuda_device_of(A):
+            fn(
+                code.data_ptr(),
+                A.data_ptr(),
+                absmax.data_ptr(),
+                out.data_ptr(),
+                blocksize,
+                A.numel(),
+                _get_raw_stream(A.device.index),
+            )
 
 
 @register_kernel("bitsandbytes::quantize_4bit", "cuda")
@@ -415,15 +417,16 @@ def _(
         else:
             fn = lib.cquantize_blockwise_fp32_nf4
 
-    with _cuda_device_of(A):
-        fn(
-            None,
-            A.data_ptr(),
-            absmax.data_ptr(),
-            out.data_ptr(),
-            blocksize,
-            n,
-        )
+    if n > 0:
+        with _cuda_device_of(A):
+            fn(
+                None,
+                A.data_ptr(),
+                absmax.data_ptr(),
+                out.data_ptr(),
+                blocksize,
+                n,
+            )
 
     return out, absmax
 
@@ -487,16 +490,17 @@ def _dequantize_4bit_impl(
     else:
         raise ValueError(f"Blockwise 4bit dequantization only supports 16/32-bit floats, but got {dtype}")
 
-    with _cuda_device_of(A):
-        fn(
-            None,
-            A.data_ptr(),
-            absmax.data_ptr(),
-            out.data_ptr(),
-            blocksize,
-            out.numel(),
-            _get_raw_stream(A.device.index),
-        )
+    if out.numel() > 0:
+        with _cuda_device_of(A):
+            fn(
+                None,
+                A.data_ptr(),
+                absmax.data_ptr(),
+                out.data_ptr(),
+                blocksize,
+                out.numel(),
+                _get_raw_stream(A.device.index),
+            )
 
 
 @register_kernel("bitsandbytes::gemv_4bit", "cuda")

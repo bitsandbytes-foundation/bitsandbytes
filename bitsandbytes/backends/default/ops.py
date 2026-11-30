@@ -282,7 +282,7 @@ def _dequantize_4bit_compute(
         out[full:] = out_dq[full:] * absmax[blocks]
     else:
         out = (out_dq.view(-1, blocksize) * absmax.view(-1, 1)).reshape(n)
-    return out.reshape(-1, *shape[1:]).to(dtype)
+    return out.reshape(shape).to(dtype)
 
 
 @register_kernel("bitsandbytes::dequantize_4bit", "default")
