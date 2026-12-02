@@ -1491,9 +1491,8 @@ __global__ void kgemm_4bit_inference_naive(
         // This is equivalent to (i+threadId.x*NUM_PER_TH)/blocksize.
         const int absidx = ((2 * offset_B) + inner_idx) >> (31 - __clz(blocksize));
 
-        local_absmax = __ldg(&(absmax[absidx]));
-
         if (row_B < M) {
+            local_absmax = __ldg(&(absmax[absidx]));
             if ((inner_idx_halved + num_values_8bit) < (K / 2)) {
                 // this is the most important for performance considerations
                 reinterpret_cast<int4(&)[num_values_8bit]>(local_B_4bit)[0] =
