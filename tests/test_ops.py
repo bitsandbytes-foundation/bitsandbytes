@@ -260,6 +260,32 @@ class Test4bitBlockwiseQuantOps:
         opcheck(torch.ops.bitsandbytes.gemv_4bit.default, (A, B_q, B.shape, absmax, code, blocksize))
 
     @pytest.mark.parametrize("device", get_available_devices())
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=id_formatter("dtype"))
+    @pytest.mark.parametrize("quant_type", ["fp4", "nf4"])
+    @pytest.mark.parametrize("out_features", [1, 2, 3, 65])
+    def test_gemv_4bit_non_multiple_of_4_rows(self, device, dtype, quant_type, out_features):
+        """Regression test for OOB absmax reads when M % 4 != 0 in kgemm_4bit_inference_naive."""
+        in_features = 256
+        blocksize = 64
+
+        torch.manual_seed(0)
+        A = torch.randn((1, in_features), dtype=dtype, device=device)
+        B = torch.randn((out_features, in_features), dtype=dtype, device=device)
+        B_q, qs = bitsandbytes.functional.quantize_4bit(
+            B, blocksize=blocksize, compress_statistics=False, quant_type=quant_type
+        )
+        out = bitsandbytes.functional.gemv_4bit(A, B_q.t(), state=qs)
+        deq = bitsandbytes.functional.dequantize_4bit(B_q, qs, quant_type=quant_type)
+        ref = torch.matmul(A.float(), deq.float().t()).to(dtype)
+
+        assert out.shape == (1, out_features)
+        assert out.dtype == dtype
+        assert torch.isfinite(out).all()
+        atol = 2e-1 if dtype == torch.bfloat16 else 5e-2
+        rtol = 5e-2 if dtype == torch.bfloat16 else 1e-2
+        torch.testing.assert_close(out, ref, rtol=rtol, atol=atol)
+
+    @pytest.mark.parametrize("device", get_available_devices())
     @pytest.mark.parametrize("requires_grad", TRUE_FALSE, ids=id_formatter("requires_grad"))
     @pytest.mark.parametrize("storage_dtype", [torch.uint8, torch.bfloat16], ids=id_formatter("storage_dtype"))
     @pytest.mark.parametrize("has_bias", TRUE_FALSE, ids=id_formatter("has_bias"))
