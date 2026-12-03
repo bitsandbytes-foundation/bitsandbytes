@@ -59,7 +59,13 @@ jobs:
       matrix:
         os: [ubuntu-22.04, ubuntu-22.04-arm, windows-2025]
         cuda_version:
-          ["11.8.0", "12.1.1", "12.4.1", "12.6.3", "12.8.1", "13.0.3", "13.2.1", "13.4.3", "13.5.0"]
+          ["11.8.0", "12.4.1", "12.6.3", "12.8.1", "13.0.3", "13.2.1", "13.4.3", "13.5.0"]
+        exclude:
+          # PyTorch has no aarch64 wheels for these CUDA versions.
+          - os: ubuntu-22.04-arm
+            cuda_version: "11.8.0"
+          - os: ubuntu-22.04-arm
+            cuda_version: "12.4.1"
         include:
           - os: windows-11-vs2026-arm
             cuda_version: "13.4.3"
