@@ -281,6 +281,43 @@ def test_quant_storage_shard_roundtrip(device, quant_type, quant_storage):
 
 
 @pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.parametrize(
+    "quant_storage", [torch.uint8, torch.float16, torch.bfloat16, torch.float32], ids=describe_dtype
+)
+@pytest.mark.parametrize("cast", ["to_float16", "to_float32", "half", "float", "bfloat16"])
+def test_linear4bit_dtype_cast_keeps_packed_weight(device, quant_storage, cast):
+    """Casting a quantized Linear4bit must not convert the packed 4-bit codes.
+
+    With a floating-point quant_storage (e.g. bfloat16 for FSDP-QLoRA) the packed weight is a floating-point
+    tensor, so nn.Module.to(dtype) / .half() / .float() used to cast it numerically: the bytes changed and the
+    layer either produced wrong outputs or failed to dequantize.
+    """
+    if device == "hpu" and not is_supported_on_hpu("nf4", torch.float32, quant_storage):
+        pytest.skip("This configuration is not supported on HPU.")
+
+    torch.manual_seed(0)
+    layer = bnb.nn.Linear4bit(64, 32, quant_type="nf4", quant_storage=quant_storage, compute_dtype=torch.float32)
+    layer = layer.to(device)
+    packed = layer.weight.data.clone()
+    ref = bnb.functional.dequantize_4bit(layer.weight.data, layer.weight.quant_state)
+
+    if cast.startswith("to_"):
+        layer = layer.to(getattr(torch, cast[len("to_") :]))
+    else:
+        layer = getattr(layer, cast)()
+
+    assert isinstance(layer.weight, bnb.nn.Params4bit)
+    assert layer.weight.dtype == quant_storage
+    assert torch.equal(layer.weight.data.view(torch.uint8), packed.view(torch.uint8))
+    out = bnb.functional.dequantize_4bit(layer.weight.data, layer.weight.quant_state)
+    torch.testing.assert_close(out, ref)
+
+    x = torch.randn(4, 64, device=device, dtype=layer.bias.dtype)
+    expected = torch.nn.functional.linear(x, ref.to(x.dtype), layer.bias)
+    torch.testing.assert_close(layer(x), expected, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("device", get_available_devices())
 @pytest.mark.parametrize("quant_type", ["nf4", "fp4"])
 @pytest.mark.parametrize("blocksize", [32, 64, 128])
 @pytest.mark.parametrize("compress_statistics", TRUE_FALSE, ids=id_formatter("compress_statistics"))

@@ -407,6 +407,20 @@ class Params4bit(torch.nn.Parameter):
             self.data, self.quant_state = _convert_weight_packed_for_cpu_inverse(self.data, self.quant_state)
         return self.to(device="xpu" if device is None else device, non_blocking=non_blocking)
 
+    # nn.Module.half()/float()/bfloat16()/double() call these directly instead of to(). Route them through
+    # to() so that a quantized weight keeps its packed storage dtype.
+    def half(self, *args, **kwargs):
+        return self.to(dtype=torch.float16) if self.bnb_quantized else super().half(*args, **kwargs)
+
+    def float(self, *args, **kwargs):
+        return self.to(dtype=torch.float32) if self.bnb_quantized else super().float(*args, **kwargs)
+
+    def bfloat16(self, *args, **kwargs):
+        return self.to(dtype=torch.bfloat16) if self.bnb_quantized else super().bfloat16(*args, **kwargs)
+
+    def double(self, *args, **kwargs):
+        return self.to(dtype=torch.float64) if self.bnb_quantized else super().double(*args, **kwargs)
+
     @overload
     def to(
         self: T,
@@ -429,6 +443,12 @@ class Params4bit(torch.nn.Parameter):
         else:
             if self.quant_state is not None:
                 self.quant_state.to(device)
+
+            # Once quantized, the data holds packed 4-bit codes stored as `quant_storage`. With a floating-point
+            # storage (e.g. bfloat16 for FSDP) a dtype cast would convert the packed bytes numerically and corrupt
+            # the weight, so keep the storage dtype, as nn.Module.to(dtype) already does for uint8 storage.
+            if self.bnb_quantized:
+                dtype = None
 
             new_param = Params4bit(
                 super().to(device=device, dtype=dtype, non_blocking=non_blocking),
