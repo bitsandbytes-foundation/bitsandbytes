@@ -292,6 +292,51 @@ def test_lion32bit_weight_decay(dim1, dim2, gtype, device):
             p2.copy_(p1.data)
 
 
+def _reference_lamb_step(p, g, state, step, lr, betas, eps, weight_decay, max_unorm):
+    """One LAMB step with the semantics of the CUDA kernels (kPreconditionOptimizer32bit2State +
+    kOptimizer32bit2State): the trust ratio is computed on the bias-corrected Adam update."""
+    beta1, beta2 = betas
+    param_norm = torch.norm(p)
+    state["m"].mul_(beta1).add_(g, alpha=1 - beta1)
+    state["v"].mul_(beta2).addcmul_(g, g, value=1 - beta2)
+    m_hat = state["m"] / (1 - beta1**step)
+    v_hat = state["v"] / (1 - beta2**step)
+    update = m_hat / (v_hat.sqrt() + eps)
+    unorm = torch.norm(update)
+    scale = (max_unorm * param_norm) / unorm if unorm > max_unorm * param_norm else 1.0
+    if weight_decay > 0.0:
+        p.mul_(1 - lr * weight_decay)
+    p.add_(update, alpha=-lr * float(scale))
+
+
+@pytest.mark.parametrize("weight_decay", [0.0, 0.01], ids=id_formatter("wd"))
+@pytest.mark.parametrize("device", get_available_devices(), ids=id_formatter("device"))
+def test_lamb32bit_trust_ratio(device, weight_decay):
+    """LAMB's trust-ratio clipping must use the norm of the bias-corrected update on every backend.
+
+    Regression test: the CPU kernel measured the norm of state1 / sqrt(state2), which is larger than the
+    bias-corrected update by sqrt(1 - beta2**t) / (1 - beta1**t) (about 3.2x on the first step with the
+    default betas), so it clipped updates that the CUDA and Triton kernels leave alone.
+    """
+    lr, betas, eps, max_unorm = 0.1, (0.9, 0.999), 1e-8, 1.0
+    p1 = torch.randn(256, 64, device=device) * 0.1
+    p2 = p1.clone()
+    ref_state = {"m": torch.zeros_like(p1), "v": torch.zeros_like(p1)}
+    bnb_optimizer = bnb.optim.LAMB(
+        [p2], lr=lr, betas=betas, eps=eps, weight_decay=weight_decay, max_unorm=max_unorm, optim_bits=32
+    )
+
+    for step in range(1, 11):
+        g = torch.randn_like(p1) * 0.01
+        p2.grad = g.clone()
+        bnb_optimizer.step()
+        _reference_lamb_step(p1, g, ref_state, step, lr, betas, eps, weight_decay, max_unorm)
+
+        torch.testing.assert_close(bnb_optimizer.state[p2]["state1"], ref_state["m"], atol=1e-6, rtol=1e-5)
+        torch.testing.assert_close(bnb_optimizer.state[p2]["state2"], ref_state["v"], atol=1e-6, rtol=1e-5)
+        torch.testing.assert_close(p2, p1, atol=1e-5, rtol=1e-4)
+
+
 skip_zeros_optimizers = {
     "adam": lambda pxx: bnb.optim.Adam(pxx, lr=0.01, weight_decay=0.1),
     "adam8bit_blockwise": lambda pxx: bnb.optim.Adam8bit(pxx, lr=0.01, weight_decay=0.1, min_8bit_size=0),
