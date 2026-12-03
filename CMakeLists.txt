@@ -267,7 +267,7 @@ elseif(BUILD_HIP)
     elseif(AMDGPU_TARGETS AND NOT CMAKE_HIP_ARCHITECTURES)
       set(CMAKE_HIP_ARCHITECTURES ${AMDGPU_TARGETS})
     elseif(NOT CMAKE_HIP_ARCHITECTURES)
-      set(CMAKE_HIP_ARCHITECTURES "gfx90a;gfx942;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201")
+      set(CMAKE_HIP_ARCHITECTURES "gfx908;gfx90a;gfx942;gfx1030;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201")
     endif()
 
     enable_language(HIP)
@@ -277,8 +277,8 @@ elseif(BUILD_HIP)
     list(APPEND SRC_FILES ${GPU_FILES})
 
     # 4-bit GEMM: build the SIMT kernel + C dispatch on ROCm.
-    set_source_files_properties(csrc/gemm_4bit_simt.cu csrc/gemm_4bit.cu PROPERTIES LANGUAGE HIP)
-    list(APPEND SRC_FILES csrc/gemm_4bit_simt.cu csrc/gemm_4bit.cu)
+    set_source_files_properties(csrc/gemm_4bit_simt.cu csrc/gemm_4bit_wmma.cu csrc/gemm_4bit.cu PROPERTIES LANGUAGE HIP)
+    list(APPEND SRC_FILES csrc/gemm_4bit_simt.cu csrc/gemm_4bit_wmma.cu csrc/gemm_4bit.cu)
 
     string(APPEND BNB_OUTPUT_NAME "_rocm")
 
@@ -440,7 +440,14 @@ if(BUILD_HIP)
 
     target_include_directories(bitsandbytes PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include ${ROCM_PATH}/include /include)
     target_link_directories(bitsandbytes PRIVATE ${ROCM_PATH}/lib /lib)
+
+    # hipcub (csrc/compat_device.cuh) depends on libhipcxx
+    find_package(libhipcxx QUIET)
     target_link_libraries(bitsandbytes PUBLIC roc::hipblas hip::hiprand)
+
+    if(libhipcxx_FOUND)
+        target_link_libraries(bitsandbytes PRIVATE libhipcxx::libhipcxx)
+    endif()
 
     # On Windows, rocblas is not pulled in transitively by roc::hipblas
     # and is needed because ops_hip.cuh uses rocblas_handle directly.
