@@ -292,10 +292,8 @@ def test_lion32bit_weight_decay(dim1, dim2, gtype, device):
             p2.copy_(p1.data)
 
 
-# Decoupled weight decay multiplies the *previous* parameter and leaves the
-# gradient-based update unscaled: p_new = p_old*(1 - lr*wd) + step_size*update.
-# See Loshchilov & Hutter, arXiv:1711.05101 Algorithm 2 for AdamW and
-# Pagliardini et al., arXiv:2409.03137 for AdEMAMix; torch.optim.AdamW does the same.
+# Decoupled weight decay scales the previous parameter, not the update:
+# p_new = p_old * (1 - lr * wd) + update, as in torch.optim.AdamW.
 str2optimizers_weight_decay = {
     "adamw": (torch.optim.AdamW, bnb.optim.AdamW),
     "ademamix": (bnb.optim.ademamix._ReferenceAdEMAMix, bnb.optim.AdEMAMix),
@@ -312,21 +310,8 @@ str2optimizers_weight_decay_8bit = {
 @pytest.mark.parametrize("dim2", [32, 1024], ids=id_formatter("dim2"))
 @pytest.mark.parametrize("device", get_available_devices(), ids=id_formatter("device"))
 def test_optimizer32bit_weight_decay(dim1, dim2, optim_name, device):
-    """AdamW/AdEMAMix must apply decoupled weight decay to the previous parameter, not to
-    the parameter after the update has been added.
-
-    The two orderings differ by lr*wd*|update| per step, so the separation grows with
-    lr*lr*wd while the kernel's own arithmetic error only grows with lr. test_optimizer32bit
-    runs these optimizers at the default weight_decay of 0, and at the lr=1e-3, wd=0.01 an
-    Adam user would typically pick the orderings stay 1.7e-7 apart, inside its 1e-6
-    tolerance. At lr=0.1, wd=0.1 they are ~1e-3 apart while agreement with the reference
-    stays at 3.9e-5 on CUDA, which is the gap this tolerance sits in.
-
-    fp32 only: the ordering is a property of the float math inside the kernel and does not
-    depend on the parameter storage dtype, and the 16-bit variants of test_optimizer32bit
-    resynchronise the parameters after every step, so at most one step of divergence is
-    ever visible and it stays inside the looser 16-bit tolerances.
-    """
+    # A large lr * wd makes the two decay orderings differ by ~1e-3, well above the
+    # kernel's own error. fp32 only: the ordering doesn't depend on the storage dtype.
     lr, weight_decay = 0.1, 0.1
 
     p1 = torch.randn(dim1, dim2, device=device) * 0.1
@@ -352,22 +337,9 @@ def test_optimizer32bit_weight_decay(dim1, dim2, optim_name, device):
 @pytest.mark.parametrize("dim2", [32, 1024], ids=id_formatter("dim2"))
 @pytest.mark.parametrize("device", get_available_devices(), ids=id_formatter("device"))
 def test_optimizer8bit_weight_decay(dim1, dim2, optim_name, device):
-    """Same decoupled weight decay requirement for the 8-bit blockwise kernels.
-
-    Comparing a full run against a 32-bit reference cannot see this: the state
-    quantization error is ~6.6e-4 per step while the two decay orderings differ by
-    ~1.6e-6. The first step is exempt, because the optimizer state is still zero and
-    therefore quantizes exactly, so one step from a fresh optimizer has a closed form:
-
-        m = (1-b1)g, v = (1-b2)g^2  =>  update = -lr*g/(|g| + eps)
-
-    and AdEMAMix also mixes in alpha*(1-b3)*g. Decoupled decay then gives
-    p1 = p0*(1 - lr*wd) + update, while applying decay afterwards scales the update
-    term by an extra (1 - lr*wd), which at these hyperparameters is 1.0e-3 away.
-
-    The tolerance is set above the 3.0e-6 the CUDA kernels leave against the closed form,
-    which comes from their fast intrinsics (__powf, __fdividef) rather than from the decay.
-    """
+    # State quantization error hides the difference over many steps, so check a single
+    # step from a fresh optimizer, where the state is exact and the update has a closed
+    # form: -lr * g / (|g| + eps), scaled by (1 + alpha * (1 - beta3)) for AdEMAMix.
     if device == "mps":
         pytest.skip("8-bit optimizers are not implemented for MPS")
 
