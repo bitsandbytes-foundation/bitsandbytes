@@ -378,15 +378,17 @@ def _optimizer_update_32bit_cpu(
 
         correction1 = 1.0 - beta1**step
         correction2 = math.sqrt(1.0 - beta2**step)
-        step_size = -lr * correction2 / correction1
 
         if weight_decay > 0.0:
             p_float.mul_(1.0 - lr * weight_decay)
 
-        update = state1 / (state2.sqrt() + eps * correction2)
+        # Bias-corrected Adam direction m_hat / (sqrt(v_hat) + eps). The trust ratio (LAMB) must be computed
+        # on this corrected update, as the CUDA and Triton kernels do; the uncorrected state1 / sqrt(state2)
+        # is larger by correction2 / correction1 and makes the clipping engage far too early.
+        update = (state1 / correction1) / (state2.sqrt() / correction2 + eps)
 
         update_scale = _compute_update_norm_and_scale(update, unorm_vec, max_unorm, param_norm)
-        p_float.add_(update, alpha=step_size * update_scale)
+        p_float.add_(update, alpha=-lr * update_scale)
 
     elif optimizer_name == "ademamix":
         # AdEMAMix (2-state): state1 shape is (2, *p.shape), state1[0]=m1, state1[1]=m2
