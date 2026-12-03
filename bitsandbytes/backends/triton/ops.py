@@ -5,7 +5,7 @@ import torch
 
 from . import kernels_4bit, kernels_8bit_quant, kernels_optim
 
-device_type = torch.accelerator.current_accelerator().type if hasattr(torch, "accelerator") else "cuda"
+device_type = torch.accelerator.current_accelerator().type
 torch_accelerator_module = getattr(torch, device_type, torch.cuda)
 
 

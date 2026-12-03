@@ -215,19 +215,13 @@ def _(A: torch.Tensor, B: torch.Tensor, blocksize: int, quant_type: str, out: to
     torch._check(out.dtype == A.dtype, lambda: f"Expected out.dtype == {A.dtype}, got {out.dtype}")
 ```
 
-### 2.2 Compatibility Shim
+### 2.2 Registration Aliases
 
-The codebase supports PyTorch 2.3+. The API names changed in PyTorch 2.4:
+The codebase supports PyTorch 2.6+. `_ops.py` aliases the registration APIs:
 
 ```python
-# This shim is at the top of _ops.py:
-if hasattr(torch.library, "register_fake"):
-    _IS_TORCH_GTE_24 = True
-    register_fake = torch.library.register_fake
-    register_kernel = torch.library.register_kernel
-else:
-    register_fake = torch.library.impl_abstract
-    register_kernel = torch.library.impl
+register_fake = torch.library.register_fake
+register_kernel = torch.library.register_kernel
 ```
 
 Always use the module-level `register_fake` and `register_kernel` from `_ops.py`, never
