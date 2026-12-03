@@ -292,6 +292,79 @@ def test_lion32bit_weight_decay(dim1, dim2, gtype, device):
             p2.copy_(p1.data)
 
 
+# Decoupled weight decay scales the previous parameter, not the update:
+# p_new = p_old * (1 - lr * wd) + update, as in torch.optim.AdamW.
+str2optimizers_weight_decay = {
+    "adamw": (torch.optim.AdamW, bnb.optim.AdamW),
+    "ademamix": (bnb.optim.ademamix._ReferenceAdEMAMix, bnb.optim.AdEMAMix),
+}
+
+str2optimizers_weight_decay_8bit = {
+    "adamw8bit_blockwise": bnb.optim.AdamW8bit,
+    "ademamix8bit_blockwise": bnb.optim.AdEMAMix8bit,
+}
+
+
+@pytest.mark.parametrize("optim_name", list(str2optimizers_weight_decay), ids=id_formatter("opt"))
+@pytest.mark.parametrize("dim1", [1024], ids=id_formatter("dim1"))
+@pytest.mark.parametrize("dim2", [32, 1024], ids=id_formatter("dim2"))
+@pytest.mark.parametrize("device", get_available_devices(), ids=id_formatter("device"))
+def test_optimizer32bit_weight_decay(dim1, dim2, optim_name, device):
+    # A large lr * wd makes the two decay orderings differ by ~1e-3, well above the
+    # kernel's own error. fp32 only: the ordering doesn't depend on the storage dtype.
+    lr, weight_decay = 0.1, 0.1
+
+    p1 = torch.randn(dim1, dim2, device=device) * 0.1
+    p2 = p1.clone()
+
+    ref_cls, bnb_cls = str2optimizers_weight_decay[optim_name]
+    torch_optimizer = ref_cls([p1], lr=lr, weight_decay=weight_decay)
+    bnb_optimizer = bnb_cls([p2], lr=lr, weight_decay=weight_decay)
+
+    for _ in range(k):
+        g = torch.randn(dim1, dim2, device=device) * 0.01
+        p1.grad = g.clone()
+        p2.grad = g.clone()
+
+        bnb_optimizer.step()
+        torch_optimizer.step()
+
+        assert_most_approx_close(p1, p2, atol=1e-4, rtol=1e-3, max_error_count=0)
+
+
+@pytest.mark.parametrize("optim_name", list(str2optimizers_weight_decay_8bit), ids=id_formatter("opt"))
+@pytest.mark.parametrize("dim1", [1024], ids=id_formatter("dim1"))
+@pytest.mark.parametrize("dim2", [32, 1024], ids=id_formatter("dim2"))
+@pytest.mark.parametrize("device", get_available_devices(), ids=id_formatter("device"))
+def test_optimizer8bit_weight_decay(dim1, dim2, optim_name, device):
+    # State quantization error hides the difference over many steps, so check a single
+    # step from a fresh optimizer, where the state is exact and the update has a closed
+    # form: -lr * g / (|g| + eps), scaled by (1 + alpha * (1 - beta3)) for AdEMAMix.
+    if device == "mps":
+        pytest.skip("8-bit optimizers are not implemented for MPS")
+
+    lr, weight_decay, eps = 0.1, 0.1, 1e-8
+
+    p0 = torch.randn(dim1, dim2, device=device) * 0.1
+    p = p0.clone()
+    g = torch.randn(dim1, dim2, device=device) * 0.01
+
+    bnb_optimizer = str2optimizers_weight_decay_8bit[optim_name]([p], lr=lr, weight_decay=weight_decay, eps=eps)
+    p.grad = g.clone()
+    bnb_optimizer.step()
+
+    update = -lr * g / (g.abs() + eps)
+    if optim_name.startswith("ademamix"):
+        group = bnb_optimizer.param_groups[0]
+        alpha = group["alpha"]
+        beta3 = group["betas"][2]
+        update = update * (1.0 + alpha * (1.0 - beta3))
+
+    expected = p0 * (1.0 - lr * weight_decay) + update
+
+    torch.testing.assert_close(p, expected, atol=1e-5, rtol=1e-4)
+
+
 skip_zeros_optimizers = {
     "adam": lambda pxx: bnb.optim.Adam(pxx, lr=0.01, weight_decay=0.1),
     "adam8bit_blockwise": lambda pxx: bnb.optim.Adam8bit(pxx, lr=0.01, weight_decay=0.1, min_8bit_size=0),
