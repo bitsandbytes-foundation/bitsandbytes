@@ -258,9 +258,6 @@ def test_linear8bit_load_state_dict_raises_runtime_for_tied_weight():
     torch.__version__ < (2, 10) and sys.version_info >= (3, 14), reason="Not supported in Python 3.14 until torch 2.10"
 )
 def test_linear8bitlt_torch_compile(device, threshold, bias, fullgraph, mode):
-    if fullgraph and torch.__version__ < (2, 5):
-        pytest.skip("fullgraph tracing of MatmulLtState requires torch >= 2.5")
-
     if platform.system() == "Windows":
         if device == "cuda":
             pytest.skip("Triton is not officially supported on Windows")
@@ -271,6 +268,16 @@ def test_linear8bitlt_torch_compile(device, threshold, bias, fullgraph, mode):
 
     if device == "cuda" and mode == "reduce-overhead" and fullgraph and threshold > 0 and torch.__version__ >= (2, 10):
         pytest.xfail("Failure due to regression in torch 2.10 related to reduced overhead mode and CUDA.")
+
+    # torch 2.6 inductor compiles for 256-bit SVE on any SVE CPU, which gives wrong
+    # results on CPUs with 128-bit SVE (e.g. Neoverse-N2/V2). Fixed in torch 2.7.
+    if (
+        device == "cpu"
+        and platform.system() == "Linux"
+        and platform.machine() == "aarch64"
+        and (2, 6) <= torch.__version__ < (2, 7)
+    ):
+        pytest.xfail("torch 2.6 inductor miscompiles on aarch64 CPUs without 256-bit SVE")
 
     dim = 256
     batch_size = 16
@@ -306,15 +313,7 @@ def test_linear8bitlt_torch_compile(device, threshold, bias, fullgraph, mode):
         torch.testing.assert_close(compiled_output, ref_output)
 
         # Test with gradients. Currently only works with threshold=0.
-        # Has a strange regression on Linux aarch64 CPU in torch==2.6.0.
-        is_broken_platform = (
-            device == "cpu"
-            and platform.system() == "Linux"
-            and platform.machine() == "aarch64"
-            and (2, 6) <= torch.__version__ < (2, 7)
-        )
-
-        if threshold == 0 and not is_broken_platform:
+        if threshold == 0:
             x.requires_grad_(True)
             y1 = net(x).sum()
             y1.backward()
