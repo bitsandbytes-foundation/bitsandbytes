@@ -495,7 +495,9 @@ __global__ void
         // Since blocksize will always be a power-of-2, we avoid more expensive
         // division by the blocksize and instead use a shift operation.
         // This is equivalent to (i+threadId.x*NUM_PER_TH)/blocksize.
-        local_abs_max = __ldg(&absmax[(i + threadIdx.x * NUM_PER_TH) >> (31 - __clz(blocksize))]);
+        if (threadIdx.x * NUM_PER_TH < valid_items_load) {
+            local_abs_max = __ldg(&absmax[(i + threadIdx.x * NUM_PER_TH) >> (31 - __clz(blocksize))]);
+        }
 
         __syncthreads();
         LoadChar(loadchar).Load(&(A[i]), qvals, valid_items_load, 128);
