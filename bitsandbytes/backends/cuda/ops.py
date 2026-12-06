@@ -1225,6 +1225,10 @@ def _optimizer_update_readam_1D_impl(
     decay_ratio: float,
     gnorm_scale: float,
     skip_zeros=False,
+    rounding: int = 0,
+    nudge_prob: float = 1.0,
+    seed: int = 0,
+    offset: int = 0,
 ) -> None:
     optimizer_fns = (
         lib.creadam_1D_grad_fp32,
@@ -1259,6 +1263,10 @@ def _optimizer_update_readam_1D_impl(
             get_ptr(absmax2),
             ct.c_float(weight_decay),
             ct.c_float(decay_ratio),
+            ct.c_int32(rounding),
+            ct.c_float(nudge_prob),
+            ct.c_uint64(seed & 0xFFFFFFFFFFFFFFFF),
+            ct.c_uint64(offset & 0xFFFFFFFFFFFFFFFF),
             ct.c_float(gnorm_scale),
             ct.c_bool(skip_zeros),
             ct.c_int32(g.numel()),
@@ -1282,6 +1290,10 @@ def _optimizer_update_readam_impl(
     decay_ratio: float,
     gnorm_scale: float,
     skip_zeros=False,
+    rounding: int = 0,
+    nudge_prob: float = 1.0,
+    seed: int = 0,
+    offset: int = 0,
 ) -> None:
     optimizer_fns = (
         lib.creadam_grad_fp32,
@@ -1316,6 +1328,10 @@ def _optimizer_update_readam_impl(
             ct.c_float(lr),
             ct.c_float(weight_decay),
             ct.c_float(decay_ratio),
+            ct.c_int32(rounding),
+            ct.c_float(nudge_prob),
+            ct.c_uint64(seed & 0xFFFFFFFFFFFFFFFF),
+            ct.c_uint64(offset & 0xFFFFFFFFFFFFFFFF),
             ct.c_float(gnorm_scale),
             ct.c_bool(skip_zeros),
             ct.c_int32(g.numel()),
@@ -1358,6 +1374,10 @@ def _optimizer_update_readam_fused_impl(
     decay_ratio: float,
     gnorm_scale: float,
     skip_zeros=False,
+    rounding: int = 0,
+    nudge_prob: float = 1.0,
+    seed: int = 0,
+    offset: int = 0,
 ) -> None:
     optimizer_fns = (
         lib.creadam_fused_grad_fp32,
@@ -1394,6 +1414,10 @@ def _optimizer_update_readam_fused_impl(
             ct.c_float(lr),
             ct.c_float(weight_decay),
             ct.c_float(decay_ratio),
+            ct.c_int32(rounding),
+            ct.c_float(nudge_prob),
+            ct.c_uint64(seed & 0xFFFFFFFFFFFFFFFF),
+            ct.c_uint64(offset & 0xFFFFFFFFFFFFFFFF),
             ct.c_float(gnorm_scale),
             ct.c_bool(skip_zeros),
             ct.c_int32(dims[0]),  # n

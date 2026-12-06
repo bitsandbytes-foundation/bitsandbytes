@@ -137,7 +137,10 @@ void quantize_cpu_bf16(float* code, bf16_t* A, float* absmax, unsigned char* out
 void quantize_cpu_fp16(float* code, fp16_t* A, float* absmax, unsigned char* out, long long blocksize, long long n);
 
 template <typename T>
-void quantizeReadamUpdateCpu(T* A, bool* decay_mask, unsigned char* out, int optim_bits, float eps, long long n);
+void quantizeReadamUpdateCpu(
+    T* A, bool* decay_mask, unsigned char* out, int optim_bits, float eps, long long n, int rounding, float nudge_prob,
+    unsigned long long seed, unsigned long long offset
+);
 
 static inline bf16_t float_to_bf16(float x) {
     uint32_t bits;

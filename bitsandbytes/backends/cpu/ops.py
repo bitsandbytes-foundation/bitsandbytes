@@ -136,7 +136,18 @@ if not isinstance(lib, ErrorHandlerMockBNBNativeLibrary):
         return out
 
     @register_kernel("bitsandbytes::quantize_readam_update", "cpu")
-    def _(A: torch.Tensor, decay_mask: torch.Tensor, optim_bits: int, eps: float) -> torch.Tensor:
+    def _(
+        A: torch.Tensor,
+        decay_mask: torch.Tensor,
+        optim_bits: int,
+        eps: float,
+        rounding: int = 0,
+        nudge_prob: float = 1.0,
+        seed: int = 0,
+        offset: int = 0,
+    ) -> torch.Tensor:
+        if A.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+            A = A.float()  # e.g. float64: same decisions, computed in fp32 like the CUDA kernels
         A = A.contiguous()
         decay_mask = decay_mask.to(torch.bool).contiguous()
         n = A.numel()
@@ -151,38 +162,18 @@ if not isinstance(lib, ErrorHandlerMockBNBNativeLibrary):
             torch.bfloat16: lib.cquantize_readam_update_cpu_bf16,
             torch.float16: lib.cquantize_readam_update_cpu_fp16,
         }
-        if A.dtype in fns:
-            fns[A.dtype](
-                get_ptr(A),
-                get_ptr(decay_mask),
-                get_ptr(out),
-                ct.c_int32(optim_bits),
-                ct.c_float(eps),
-                ct.c_longlong(n),
-            )
-            return out
-
-        # generic fallback (e.g. float64): same logic in torch
-        n_levels, sign_bit = 1 << (optim_bits - 2), 1 << (optim_bits - 1)
-        u = A.reshape(-1).float()
-        mask = decay_mask.reshape(-1)
-        mag = u.abs().clamp(min=eps, max=1.0)
-        if n_levels == 1:
-            mag_id = (mag > 0.5).to(torch.int32)
-        else:
-            t = (mag.log() - math.log(eps)) / (math.log(0.1) - math.log(eps))
-            log_id = torch.floor(t * (n_levels - 1) + 0.5).clamp(max=n_levels - 1)
-            m = torch.floor((mag - 0.1) * (n_levels / 0.9) + 0.5).clamp(max=n_levels)
-            mag_id = torch.where(mag <= 0.1, log_id, (n_levels - 1) + m).to(torch.int32)
-        mag_id = torch.where(mask & (mag_id > 0), mag_id - 1, mag_id)
-        code = mag_id | torch.where(u < 0, sign_bit, 0).to(torch.int32)
-
-        n_bytes = (n + k - 1) // k
-        if n_bytes * k > n:
-            code = torch.cat([code, code.new_zeros(n_bytes * k - n)])
-        shifts = torch.arange(k, dtype=torch.int32, device=code.device) * optim_bits
-        packed = (code.view(n_bytes, k) << shifts).sum(dim=1)
-        out.view(-1)[:n_bytes].copy_(packed.to(torch.uint8))
+        fns[A.dtype](
+            get_ptr(A),
+            get_ptr(decay_mask),
+            get_ptr(out),
+            ct.c_int32(optim_bits),
+            ct.c_float(eps),
+            ct.c_longlong(n),
+            ct.c_int32(rounding),
+            ct.c_float(nudge_prob),
+            ct.c_uint64(seed & 0xFFFFFFFFFFFFFFFF),
+            ct.c_uint64(offset & 0xFFFFFFFFFFFFFFFF),
+        )
         return out
 
     @register_kernel("bitsandbytes::dequantize_readam_update", "cpu")
@@ -454,9 +445,19 @@ def _dequant_readam_update_fp32_direct(
 
 
 def _quant_readam_update_fp32_direct(
-    A_fp32: torch.Tensor, out_uint8: torch.Tensor, decay_mask: torch.Tensor, optim_bits: int, eps: float
+    A_fp32: torch.Tensor,
+    out_uint8: torch.Tensor,
+    decay_mask: torch.Tensor,
+    optim_bits: int,
+    eps: float,
+    rounding: int = 0,
+    nudge_prob: float = 1.0,
+    seed: int = 0,
+    offset: int = 0,
 ) -> None:
-    out = torch.ops.bitsandbytes.quantize_readam_update(A_fp32, decay_mask, optim_bits, eps)
+    out = torch.ops.bitsandbytes.quantize_readam_update(
+        A_fp32, decay_mask, optim_bits, eps, rounding, nudge_prob, seed, offset
+    )
     out_uint8.copy_(out)
 
 
@@ -588,6 +589,10 @@ def _optimizer_update_readam_1D_cpu(
     decay_ratio: float,
     gnorm_scale: float,
     skip_zeros=False,
+    rounding: int = 0,
+    nudge_prob: float = 1.0,
+    seed: int = 0,
+    offset: int = 0,
 ) -> None:
     blocksize = 256
 
@@ -630,7 +635,9 @@ def _optimizer_update_readam_1D_cpu(
     p.data.copy_(p_fp32)
 
     # Re-quantize states
-    _quant_readam_update_fp32_direct(state1_fp32, state1, decay_mask, optim_bits, eps)
+    _quant_readam_update_fp32_direct(
+        state1_fp32, state1, decay_mask, optim_bits, eps, rounding, nudge_prob, seed, offset
+    )
     _quant_blockwise_fp32_direct(state2_fp32, qmap2, absmax2, state2, blocksize)
 
 
@@ -651,6 +658,10 @@ def _optimizer_update_readam_cpu(
     decay_ratio: float,
     gnorm_scale: float,
     skip_zeros=False,
+    rounding: int = 0,
+    nudge_prob: float = 1.0,
+    seed: int = 0,
+    offset: int = 0,
 ) -> None:
     # Dequantize states
     state1_fp32 = _dequant_readam_update_fp32_direct(state1, g.shape, optim_bits, eps)
@@ -698,7 +709,9 @@ def _optimizer_update_readam_cpu(
     p.data.copy_(p_fp32)
 
     # Re-quantize states
-    _quant_readam_update_fp32_direct(state1_fp32, state1, decay_mask, optim_bits, eps)
+    _quant_readam_update_fp32_direct(
+        state1_fp32, state1, decay_mask, optim_bits, eps, rounding, nudge_prob, seed, offset
+    )
 
 
 register_kernel("bitsandbytes::optimizer_update_8bit_blockwise", "cpu")(_optimizer_update_8bit_blockwise_cpu)

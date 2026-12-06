@@ -368,12 +368,22 @@ def _(A: torch.Tensor, code: torch.Tensor, blocksize: int) -> tuple[torch.Tensor
 
 
 torch.library.define(
-    "bitsandbytes::quantize_readam_update", "(Tensor A, Tensor decay_mask, int optim_bits, float eps) -> Tensor"
+    "bitsandbytes::quantize_readam_update",
+    "(Tensor A, Tensor decay_mask, int optim_bits, float eps, int rounding=0, float nudge_prob=1.0, int seed=0, int offset=0) -> Tensor",
 )
 
 
 @register_fake("bitsandbytes::quantize_readam_update")
-def _(A: torch.Tensor, decay_mask: torch.Tensor, optim_bits: int, eps: float) -> torch.Tensor:
+def _(
+    A: torch.Tensor,
+    decay_mask: torch.Tensor,
+    optim_bits: int,
+    eps: float,
+    rounding: int = 0,
+    nudge_prob: float = 1.0,
+    seed: int = 0,
+    offset: int = 0,
+) -> torch.Tensor:
     torch._check(optim_bits in [2, 4, 8], lambda: f"optim_bits must be one of [2, 4, 8], got {optim_bits}")
     torch._check(
         A.dtype in (torch.float16, torch.bfloat16, torch.float32),
@@ -553,7 +563,7 @@ def _(
 
 torch.library.define(
     "bitsandbytes::optimizer_update_readam_1D",
-    "(Tensor(a0!) g, Tensor(a1!) p, Tensor(a2!) state1, Tensor(a3!) state2, int optim_bits, float beta1, float beta2, float eps, int step, float lr, Tensor(a4!) qmap2, Tensor(a5!) absmax2, float weight_decay, float decay_ratio, float gnorm_scale, bool skip_zeros=False) -> ()",
+    "(Tensor(a0!) g, Tensor(a1!) p, Tensor(a2!) state1, Tensor(a3!) state2, int optim_bits, float beta1, float beta2, float eps, int step, float lr, Tensor(a4!) qmap2, Tensor(a5!) absmax2, float weight_decay, float decay_ratio, float gnorm_scale, bool skip_zeros=False, int rounding=0, float nudge_prob=1.0, int seed=0, int offset=0) -> ()",
 )
 
 
@@ -575,6 +585,10 @@ def _(
     decay_ratio: float,
     gnorm_scale: float,
     skip_zeros=False,
+    rounding: int = 0,
+    nudge_prob: float = 1.0,
+    seed: int = 0,
+    offset: int = 0,
 ) -> None:
     torch._check(
         g.numel() == p.numel(),
@@ -606,7 +620,7 @@ def _(
 
 torch.library.define(
     "bitsandbytes::optimizer_update_readam",
-    "(Tensor(a0!) g, Tensor(a1!) p, Tensor(a2!) state1, Tensor(a3!) state2_row, Tensor(a4!) state2_col, Tensor(a5!) state2_mean, int optim_bits, float beta1, float beta2, float eps, int step, float lr, float weight_decay, float decay_ratio, float gnorm_scale, bool skip_zeros=False) -> ()",
+    "(Tensor(a0!) g, Tensor(a1!) p, Tensor(a2!) state1, Tensor(a3!) state2_row, Tensor(a4!) state2_col, Tensor(a5!) state2_mean, int optim_bits, float beta1, float beta2, float eps, int step, float lr, float weight_decay, float decay_ratio, float gnorm_scale, bool skip_zeros=False, int rounding=0, float nudge_prob=1.0, int seed=0, int offset=0) -> ()",
 )
 
 
@@ -628,6 +642,10 @@ def _(
     decay_ratio: float,
     gnorm_scale: float,
     skip_zeros=False,
+    rounding: int = 0,
+    nudge_prob: float = 1.0,
+    seed: int = 0,
+    offset: int = 0,
 ) -> None:
     torch._check(
         g.numel() == p.numel(),
@@ -655,7 +673,7 @@ def _(
 
 torch.library.define(
     "bitsandbytes::optimizer_update_readam_fused",
-    "(Tensor(a0!) g, Tensor(a1!) p, Tensor(a2!) state1, Tensor(a3!) state2_row, Tensor(a4!) state2_col, Tensor(a5!) state2_mean, Tensor(a6!) state2_accum_row, Tensor(a7!) state2_accum_col, int optim_bits, int[4] dims, float beta1, float beta2, float eps, int step, float lr, float weight_decay, float decay_ratio, float gnorm_scale, bool skip_zeros=False) -> ()",
+    "(Tensor(a0!) g, Tensor(a1!) p, Tensor(a2!) state1, Tensor(a3!) state2_row, Tensor(a4!) state2_col, Tensor(a5!) state2_mean, Tensor(a6!) state2_accum_row, Tensor(a7!) state2_accum_col, int optim_bits, int[4] dims, float beta1, float beta2, float eps, int step, float lr, float weight_decay, float decay_ratio, float gnorm_scale, bool skip_zeros=False, int rounding=0, float nudge_prob=1.0, int seed=0, int offset=0) -> ()",
 )
 
 
@@ -680,6 +698,10 @@ def _(
     decay_ratio: float,
     gnorm_scale: float,
     skip_zeros=False,
+    rounding: int = 0,
+    nudge_prob: float = 1.0,
+    seed: int = 0,
+    offset: int = 0,
 ) -> None:
     torch._check(
         g.numel() == p.numel(),

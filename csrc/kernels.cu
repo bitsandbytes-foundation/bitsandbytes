@@ -6,6 +6,7 @@
 #include "common.cuh"
 #include "compat_device.cuh"
 #include "kernels.cuh"
+#include "readam_quant.h"
 
 #define HLF_MAX 65504
 #define TH 1024
@@ -1339,47 +1340,21 @@ template <int OPTIMIZER_BITS> __device__ __forceinline__ float readam_level(int 
     return 0.1f + 0.9f * (float)(mag_id - N + 1) / N;
 }
 
-// `vals` is the array of signed values containing `8/OPTIMIZER_BITS` entries which are packed into 1 byte.
+// `vals` holds the 8/OPTIMIZER_BITS signed values that are packed into one byte; `first_idx` is the flat index of
+// vals[0] in the parameter (used only to draw the random numbers of the stochastic modes, see readam_quant.h).
 template <int OPTIMIZER_BITS>
-__device__ __forceinline__ unsigned char quantize_update(const float* vals, const bool* in_decay, const float eps) {
-
-    constexpr int N = 1 << (OPTIMIZER_BITS - 2); // magnitude levels per region
-    constexpr int SIGN_BIT = 1 << (OPTIMIZER_BITS - 1);
-
+__device__ __forceinline__ unsigned char quantize_update(
+    const float* vals, const bool* in_decay, const float eps, const int rounding, const float nudge_prob,
+    const unsigned long long seed, const unsigned long long offset, const long long first_idx
+) {
     unsigned char packed_byte = 0;
-
 #pragma unroll
     for (int j = 0; j < (8 / OPTIMIZER_BITS); ++j) {
-        float val = vals[j];
-
-        bool is_negative = val < 0.0f;
-        // Clamp magnitude to [eps, 1.0f]
-        float mag = fminf(fmaxf(fabsf(val), eps), 1.0f);
-
-        int mag_id;
-        if constexpr (N == 1) {
-            // 2-bit: levels {eps, 1.0}, pick the nearest one.
-            mag_id = mag > 0.5f ? 1 : 0;
-        } else if (mag <= 0.1f) {
-            // Log region: round in log space to one of the N levels in [eps, 0.1].
-            float t = (logf(mag) - logf(eps)) / (logf(0.1f) - logf(eps));
-            mag_id = min((int)roundf(t * (N - 1)), N - 1);
-        } else {
-            // Linear region: m = 0 corresponds to 0.1 (the top log level, id N-1), m = 1..N to ids N..2N-1.
-            int m = (int)roundf((mag - 0.1f) * (N / 0.9f));
-            mag_id = N - 1 + min(m, N);
-        }
-
-        // incase the coordinate is in the decay regime, move one step closer towards zero (paper eq. 7).
-        mag_id = (in_decay[j] && mag_id > 0) ? mag_id - 1 : mag_id;
-
-        unsigned char val_ind = (unsigned char)mag_id;
-        if (is_negative)
-            val_ind |= SIGN_BIT;
-
-        packed_byte |= (val_ind << (j * OPTIMIZER_BITS));
+        const float u = (rounding == READAM_ROUND_NEAREST) ? 0.0f : readam_uniform(seed, offset, first_idx + j);
+        const unsigned char code =
+            readam_quantize_one(vals[j], in_decay[j], OPTIMIZER_BITS, eps, rounding, nudge_prob, u);
+        packed_byte |= (unsigned char)(code << (j * OPTIMIZER_BITS));
     }
-
     return packed_byte;
 }
 
@@ -1406,7 +1381,8 @@ template <typename T, int OPTIMIZER_BITS, int NUM_THREADS>
 __launch_bounds__(256, 3) __global__ void kOptimizerStaticReadam1D(
     T* p, T* __restrict__ const g, unsigned char* state1, unsigned char* state2, const float beta1, const float beta2,
     const float eps, const int step, const float lr, float* __restrict__ const quantiles2, float* absmax2,
-    float weight_decay, float decay_ratio, const float gnorm_scale, const bool skip_zeros, const int n
+    float weight_decay, float decay_ratio, int rounding, float nudge_prob, unsigned long long seed,
+    unsigned long long offset, const float gnorm_scale, const bool skip_zeros, const int n
 ) {
 
     constexpr int N_PER_TH = 8 / OPTIMIZER_BITS;
@@ -1553,7 +1529,9 @@ __launch_bounds__(256, 3) __global__ void kOptimizerStaticReadam1D(
         StoreT(temp_storage.storeh).Store(&(p[i]), p_vals, valid_items);
 
         //  quantizaztion: 2.67/1.70  -> 3.4/3.3
-        c1s[0] = quantize_update<OPTIMIZER_BITS>(s1_vals, s1_in_decay, eps);
+        c1s[0] = quantize_update<OPTIMIZER_BITS>(
+            s1_vals, s1_in_decay, eps, rounding, nudge_prob, seed, offset, (long long)i + threadIdx.x * N_PER_TH
+        );
         __syncthreads();
         StoreCharPacked(temp_storage.storecpacked).Store(&(state1[i_packed]), c1s, valid_items_packed);
 #pragma unroll N_PER_TH
@@ -1569,7 +1547,8 @@ template <typename T, int OPTIMIZER_BITS, int NUM_THREADS>
 __launch_bounds__(256, 3) __global__ void kOptimizerStaticReadam(
     T* p, T* __restrict__ const g, unsigned char* state1, float* __restrict__ const state2_row,
     float* __restrict__ const state2_col, float* __restrict__ const state2_mean, const float beta1, const float beta2,
-    const float eps, const int step, const float lr, float weight_decay, float decay_ratio, const float gnorm_scale,
+    const float eps, const int step, const float lr, float weight_decay, float decay_ratio, int rounding,
+    float nudge_prob, unsigned long long seed, unsigned long long offset, const float gnorm_scale,
     const bool skip_zeros, const int n, const int n_rows, const int n_cols, const int stride_batch
 ) {
     constexpr int N_PER_TH = 8 / OPTIMIZER_BITS;
@@ -1723,7 +1702,9 @@ __launch_bounds__(256, 3) __global__ void kOptimizerStaticReadam(
         StoreT(temp_storage.storeh).Store(&(p[i]), p_vals, valid_items);
 
         //  quantizaztion: 2.67/1.70  -> 3.4/3.3
-        c1s[0] = quantize_update<OPTIMIZER_BITS>(s1_vals, s1_in_decay, eps);
+        c1s[0] = quantize_update<OPTIMIZER_BITS>(
+            s1_vals, s1_in_decay, eps, rounding, nudge_prob, seed, offset, (long long)thread_base_idx
+        );
         __syncthreads();
         StoreCharPacked(temp_storage.storecpacked).Store(&(state1[i_packed]), c1s, valid_items_packed);
     }
@@ -1736,8 +1717,9 @@ __launch_bounds__(NUM_THREADS, 3) __global__ void kOptimizerStaticReadamFused(
     T* p, T* __restrict__ const g, unsigned char* state1, float* __restrict__ const state2_row,
     float* __restrict__ const state2_col, float* __restrict__ const state2_mean, float* state2_accum_row,
     float* state2_accum_col, const float beta1, const float beta2, const float eps, const int step, const float lr,
-    float weight_decay, float decay_ratio, const float gnorm_scale, const bool skip_zeros, const int n,
-    const int n_batch, const int n_rows_per_batch, const int n_cols_per_batch, const int n_tileblocks_per_batch,
+    float weight_decay, float decay_ratio, int rounding, float nudge_prob, unsigned long long seed,
+    unsigned long long offset, const float gnorm_scale, const bool skip_zeros, const int n, const int n_batch,
+    const int n_rows_per_batch, const int n_cols_per_batch, const int n_tileblocks_per_batch,
     const int n_rows_per_tileblock, const int stride_batch, const int stride_tile_per_tileblock, const int k_tiles
 ) {
 
@@ -1911,7 +1893,9 @@ __launch_bounds__(NUM_THREADS, 3) __global__ void kOptimizerStaticReadamFused(
                 __syncwarp();
 
                 // quantize and store the updated state1 values
-                c1s[0] = quantize_update<OPTIMIZER_BITS>(s1_vals, s1_in_decay, eps);
+                c1s[0] = quantize_update<OPTIMIZER_BITS>(
+                    s1_vals, s1_in_decay, eps, rounding, nudge_prob, seed, offset, base_idx + t_col_elems_processed
+                );
                 StoreCharPacked(temp_storage[t_row_idx].storecpacked)
                     .Store(&(state1[base_idx_packed]), c1s, valid_items_packed);
 
@@ -2535,7 +2519,8 @@ MAKE_OptimizerStatic8bit1StateBlockwise(ADAGRAD, bnb_bfloat16, 256, 1)
     template __global__ void kOptimizerStaticReadam1D<gtype, optim_bits, num_threads>(                                 \
         gtype * p, gtype* __restrict__ const g, unsigned char* state1, unsigned char* state2, const float beta1,       \
         const float beta2, const float eps, const int step, const float lr, float* __restrict__ const quantiles2,      \
-        float* absmax2, float weight_decay, float decay_ratio, const float gnorm_scale, const bool skip_zeros,         \
+        float* absmax2, float weight_decay, float decay_ratio, int rounding, float nudge_prob,                         \
+        unsigned long long seed, unsigned long long offset, const float gnorm_scale, const bool skip_zeros,            \
         const int n                                                                                                    \
     );
 
@@ -2548,8 +2533,8 @@ MAKE_OptimizerStaticReadam1D(float, 2, 256) MAKE_OptimizerStaticReadam1D(float, 
         gtype * p, gtype* __restrict__ const g, unsigned char* state1, float* __restrict__ const state2_row,           \
         float* __restrict__ const state2_col, float* __restrict__ const state2_mean, const float beta1,                \
         const float beta2, const float eps, const int step, const float lr, float weight_decay, float decay_ratio,     \
-        const float gnorm_scale, const bool skip_zeros, const int n, const int n_rows, const int n_cols,               \
-        const int stride_batch                                                                                         \
+        int rounding, float nudge_prob, unsigned long long seed, unsigned long long offset, const float gnorm_scale,   \
+        const bool skip_zeros, const int n, const int n_rows, const int n_cols, const int stride_batch                 \
     );
 
     MAKE_OptimizerStaticReadam(float, 2, 256) MAKE_OptimizerStaticReadam(float, 4, 256) MAKE_OptimizerStaticReadam(float, 8, 256) MAKE_OptimizerStaticReadam(half, 2, 256) MAKE_OptimizerStaticReadam(
@@ -2561,7 +2546,8 @@ MAKE_OptimizerStaticReadam1D(float, 2, 256) MAKE_OptimizerStaticReadam1D(float, 
         gtype * p, gtype* __restrict__ const g, unsigned char* state1, float* __restrict__ const state2_row,           \
         float* __restrict__ const state2_col, float* __restrict__ const state2_mean, float* state2_accum_row,          \
         float* state2_accum_col, const float beta1, const float beta2, const float eps, const int step,                \
-        const float lr, float weight_decay, float decay_ratio, const float gnorm_scale, const bool skip_zeros,         \
+        const float lr, float weight_decay, float decay_ratio, int rounding, float nudge_prob,                         \
+        unsigned long long seed, unsigned long long offset, const float gnorm_scale, const bool skip_zeros,            \
         const int n, const int n_batch, const int n_rows_per_batch, const int n_cols_per_batch,                        \
         const int n_tileblocks_per_batch, const int n_rows_per_tileblock, const int stride_batch,                      \
         const int stride_tile_per_tileblock, const int k_tiles                                                         \

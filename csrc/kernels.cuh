@@ -69,14 +69,16 @@ template <typename T, int OPTIMIZER_BITS, int NUM_THREADS>
 __global__ void kOptimizerStaticReadam1D(
     T* p, T* __restrict__ const g, unsigned char* state1, unsigned char* state2, const float beta1, const float beta2,
     const float eps, const int step, const float lr, float* __restrict__ const quantiles2, float* absmax2,
-    float weight_decay, float decay_ratio, const float gnorm_scale, const bool skip_zeros, const int n
+    float weight_decay, float decay_ratio, int rounding, float nudge_prob, unsigned long long seed,
+    unsigned long long offset, const float gnorm_scale, const bool skip_zeros, const int n
 );
 
 template <typename T, int OPTIMIZER_BITS, int NUM_THREADS>
 __global__ void kOptimizerStaticReadam(
     T* p, T* __restrict__ const g, unsigned char* state1, float* __restrict__ const state2_row,
     float* __restrict__ const state2_col, float* __restrict__ const state2_mean, const float beta1, const float beta2,
-    const float eps, const int step, const float lr, float weight_decay, float decay_ratio, const float gnorm_scale,
+    const float eps, const int step, const float lr, float weight_decay, float decay_ratio, int rounding,
+    float nudge_prob, unsigned long long seed, unsigned long long offset, const float gnorm_scale,
     const bool skip_zeros, const int n, const int n_rows, const int n_cols, const int stride_batch
 );
 
@@ -85,8 +87,9 @@ __global__ void kOptimizerStaticReadamFused(
     T* p, T* __restrict__ const g, unsigned char* state1, float* __restrict__ const state2_row,
     float* __restrict__ const state2_col, float* __restrict__ const state2_mean, float* state2_accum_row,
     float* state2_accum_col, const float beta1, const float beta2, const float eps, const int step, const float lr,
-    float weight_decay, float decay_ratio, const float gnorm_scale, const bool skip_zeros, const int n,
-    const int n_batch, const int n_rows_per_batch, const int n_cols_per_batch, const int n_tileblocks_per_batch,
+    float weight_decay, float decay_ratio, int rounding, float nudge_prob, unsigned long long seed,
+    unsigned long long offset, const float gnorm_scale, const bool skip_zeros, const int n, const int n_batch,
+    const int n_rows_per_batch, const int n_cols_per_batch, const int n_tileblocks_per_batch,
     const int n_rows_per_tileblock, const int stride_batch, const int stride_tile_per_tileblock, const int k_tiles
 );
 

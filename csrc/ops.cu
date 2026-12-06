@@ -196,8 +196,8 @@ void optimizerStatic8bitBlockwise(
 template <typename T, int OPTIMIZER_BITS>
 void optimizerStaticReadam1D(
     T* p, T* g, unsigned char* state1, unsigned char* state2, float beta1, float beta2, float eps, int step, float lr,
-    float* quantiles2, float* absmax2, float weight_decay, float decay_ratio, const float gnorm_scale, bool skip_zeros,
-    int n
+    float* quantiles2, float* absmax2, float weight_decay, float decay_ratio, int rounding, float nudge_prob,
+    unsigned long long seed, unsigned long long offset, const float gnorm_scale, bool skip_zeros, int n
 ) {
     // each thread will handle 1 byte of state1 (U in our case) and whatever corresponding number of elements for
     // state2. For example, if OPTIMIZER_BITS=2, then each thread will handle 1 entry of state1 which will have values
@@ -207,8 +207,8 @@ void optimizerStaticReadam1D(
     int num_blocks = (n + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
     kOptimizerStaticReadam1D<T, OPTIMIZER_BITS, NUM_THREADS_READAM><<<num_blocks, NUM_THREADS_READAM>>>(
-        p, g, state1, state2, beta1, beta2, eps, step, lr, quantiles2, absmax2, weight_decay, decay_ratio, gnorm_scale,
-        skip_zeros, n
+        p, g, state1, state2, beta1, beta2, eps, step, lr, quantiles2, absmax2, weight_decay, decay_ratio, rounding,
+        nudge_prob, seed, offset, gnorm_scale, skip_zeros, n
     );
     BNB_CHECK_RETURN(BNB_PEEK_LAST_ERROR());
 }
@@ -216,8 +216,9 @@ void optimizerStaticReadam1D(
 template <typename T, int OPTIMIZER_BITS>
 void optimizerStaticReadam(
     T* p, T* g, unsigned char* state1, float* state2_row, float* state2_col, float* state2_mean, float beta1,
-    float beta2, float eps, int step, float lr, float weight_decay, float decay_ratio, const float gnorm_scale,
-    bool skip_zeros, int n, int n_rows_per_batch, int n_cols_per_batch
+    float beta2, float eps, int step, float lr, float weight_decay, float decay_ratio, int rounding, float nudge_prob,
+    unsigned long long seed, unsigned long long offset, const float gnorm_scale, bool skip_zeros, int n,
+    int n_rows_per_batch, int n_cols_per_batch
 ) {
     // 64-bit: n * OPTIMIZER_BITS overflows int32 for n > 2^31 / OPTIMIZER_BITS (e.g. 268M elements at 8 bits).
     const int64_t total_bytes = ((int64_t)n * OPTIMIZER_BITS + 7) / 8; // handle bit packing for 2 and 4 bits
@@ -226,7 +227,7 @@ void optimizerStaticReadam(
 
     kOptimizerStaticReadam<T, OPTIMIZER_BITS, NUM_THREADS_READAM><<<num_blocks, NUM_THREADS_READAM>>>(
         p, g, state1, state2_row, state2_col, state2_mean, beta1, beta2, eps, step, lr, weight_decay, decay_ratio,
-        gnorm_scale, skip_zeros, n, n_rows_per_batch, n_cols_per_batch, stride_batch
+        rounding, nudge_prob, seed, offset, gnorm_scale, skip_zeros, n, n_rows_per_batch, n_cols_per_batch, stride_batch
     );
     BNB_CHECK_RETURN(BNB_PEEK_LAST_ERROR());
 }
@@ -236,8 +237,9 @@ template <typename T, int OPTIMIZER_BITS, int N_ROWS_PER_TILE>
 static void launchReadamFused(
     T* p, T* g, unsigned char* state1, float* state2_row, float* state2_col, float* state2_mean,
     float* state2_accum_row, float* state2_accum_col, float beta1, float beta2, float eps, int step, float lr,
-    float weight_decay, float decay_ratio, const float gnorm_scale, bool skip_zeros, int n, int n_batch,
-    int n_rows_per_batch, int n_cols_per_batch
+    float weight_decay, float decay_ratio, int rounding, float nudge_prob, unsigned long long seed,
+    unsigned long long offset, const float gnorm_scale, bool skip_zeros, int n, int n_batch, int n_rows_per_batch,
+    int n_cols_per_batch
 ) {
     // we want one thread block to process many vertical tiles, so that the atomic adds are fewer.
 
@@ -269,8 +271,9 @@ static void launchReadamFused(
 
     kOptimizerStaticReadamFused<T, OPTIMIZER_BITS, NUM_THREADS_READAM, N_ROWS_PER_TILE><<<grid, NUM_THREADS_READAM>>>(
         p, g, state1, state2_row, state2_col, state2_mean, state2_accum_row, state2_accum_col, beta1, beta2, eps, step,
-        lr, weight_decay, decay_ratio, gnorm_scale, skip_zeros, n, n_batch, n_rows_per_batch, n_cols_per_batch,
-        n_tileblocks_per_batch, n_rows_per_tileblock, stride_batch, stride_tile_per_tileblock, k_tiles
+        lr, weight_decay, decay_ratio, rounding, nudge_prob, seed, offset, gnorm_scale, skip_zeros, n, n_batch,
+        n_rows_per_batch, n_cols_per_batch, n_tileblocks_per_batch, n_rows_per_tileblock, stride_batch,
+        stride_tile_per_tileblock, k_tiles
     );
     BNB_CHECK_RETURN(BNB_PEEK_LAST_ERROR());
 }
@@ -279,8 +282,9 @@ template <typename T, int OPTIMIZER_BITS>
 void optimizerStaticReadamFused(
     T* p, T* g, unsigned char* state1, float* state2_row, float* state2_col, float* state2_mean,
     float* state2_accum_row, float* state2_accum_col, float beta1, float beta2, float eps, int step, float lr,
-    float weight_decay, float decay_ratio, const float gnorm_scale, bool skip_zeros, int n, int n_batch,
-    int n_rows_per_batch, int n_cols_per_batch
+    float weight_decay, float decay_ratio, int rounding, float nudge_prob, unsigned long long seed,
+    unsigned long long offset, const float gnorm_scale, bool skip_zeros, int n, int n_batch, int n_rows_per_batch,
+    int n_cols_per_batch
 ) {
     /*
     Summary: We look at the entire N-d weight tensor as a flattened 3D matrix of shape (batch, n_rows_per_batch,
@@ -300,17 +304,20 @@ void optimizerStaticReadamFused(
     if (n_cols_per_batch >= 32 * N_PER_TH) {
         launchReadamFused<T, OPTIMIZER_BITS, /*N_ROWS_PER_TILE=*/8>(
             p, g, state1, state2_row, state2_col, state2_mean, state2_accum_row, state2_accum_col, beta1, beta2, eps,
-            step, lr, weight_decay, decay_ratio, gnorm_scale, skip_zeros, n, n_batch, n_rows_per_batch, n_cols_per_batch
+            step, lr, weight_decay, decay_ratio, rounding, nudge_prob, seed, offset, gnorm_scale, skip_zeros, n,
+            n_batch, n_rows_per_batch, n_cols_per_batch
         );
     } else if (n_cols_per_batch >= 16 * N_PER_TH) {
         launchReadamFused<T, OPTIMIZER_BITS, /*N_ROWS_PER_TILE=*/16>(
             p, g, state1, state2_row, state2_col, state2_mean, state2_accum_row, state2_accum_col, beta1, beta2, eps,
-            step, lr, weight_decay, decay_ratio, gnorm_scale, skip_zeros, n, n_batch, n_rows_per_batch, n_cols_per_batch
+            step, lr, weight_decay, decay_ratio, rounding, nudge_prob, seed, offset, gnorm_scale, skip_zeros, n,
+            n_batch, n_rows_per_batch, n_cols_per_batch
         );
     } else {
         launchReadamFused<T, OPTIMIZER_BITS, /*N_ROWS_PER_TILE=*/32>(
             p, g, state1, state2_row, state2_col, state2_mean, state2_accum_row, state2_accum_col, beta1, beta2, eps,
-            step, lr, weight_decay, decay_ratio, gnorm_scale, skip_zeros, n, n_batch, n_rows_per_batch, n_cols_per_batch
+            step, lr, weight_decay, decay_ratio, rounding, nudge_prob, seed, offset, gnorm_scale, skip_zeros, n,
+            n_batch, n_rows_per_batch, n_cols_per_batch
         );
     }
 
@@ -748,8 +755,9 @@ MAKE_optimizerStatic8bitBlockwise(float, ADEMAMIX);
 #define MAKE_optimizerStaticReadam1D(gtype, optim_bits)                                                                \
     template void optimizerStaticReadam1D<gtype, optim_bits>(                                                          \
         gtype * p, gtype * g, unsigned char* state1, unsigned char* state2, float beta1, float beta2, float eps,       \
-        int step, float lr, float* quantiles2, float* absmax2, float weight_decay, float decay_ratio,                  \
-        const float gnorm_scale, bool skip_zeros, int n                                                                \
+        int step, float lr, float* quantiles2, float* absmax2, float weight_decay, float decay_ratio, int rounding,    \
+        float nudge_prob, unsigned long long seed, unsigned long long offset, const float gnorm_scale,                 \
+        bool skip_zeros, int n                                                                                         \
     );
 
 MAKE_optimizerStaticReadam1D(half, 2);
@@ -765,8 +773,9 @@ MAKE_optimizerStaticReadam1D(bnb_bfloat16, 8);
 #define MAKE_optimizerStaticReadam(gtype, optim_bits)                                                                  \
     template void optimizerStaticReadam<gtype, optim_bits>(                                                            \
         gtype * p, gtype * g, unsigned char* state1, float* state2_row, float* state2_col, float* state2_mean,         \
-        float beta1, float beta2, float eps, int step, float lr, float weight_decay, float decay_ratio,                \
-        const float gnorm_scale, bool skip_zeros, int n, int n_rows_per_batch, int n_cols_per_batch                    \
+        float beta1, float beta2, float eps, int step, float lr, float weight_decay, float decay_ratio, int rounding,  \
+        float nudge_prob, unsigned long long seed, unsigned long long offset, const float gnorm_scale,                 \
+        bool skip_zeros, int n, int n_rows_per_batch, int n_cols_per_batch                                             \
     );
 
 MAKE_optimizerStaticReadam(half, 2);
@@ -783,8 +792,9 @@ MAKE_optimizerStaticReadam(bnb_bfloat16, 8);
     template void optimizerStaticReadamFused<gtype, optim_bits>(                                                       \
         gtype * p, gtype * g, unsigned char* state1, float* state2_row, float* state2_col, float* state2_mean,         \
         float* state2_accum_row, float* state2_accum_col, float beta1, float beta2, float eps, int step, float lr,     \
-        float weight_decay, float decay_ratio, const float gnorm_scale, bool skip_zeros, int n, int n_batch,           \
-        int n_rows_per_batch, int n_cols_per_batch                                                                     \
+        float weight_decay, float decay_ratio, int rounding, float nudge_prob, unsigned long long seed,                \
+        unsigned long long offset, const float gnorm_scale, bool skip_zeros, int n, int n_batch, int n_rows_per_batch, \
+        int n_cols_per_batch                                                                                           \
     );
 
 MAKE_optimizerStaticReadamFused(half, 2);

@@ -11,6 +11,9 @@ import torch
 import bitsandbytes.functional as F
 from bitsandbytes.optim.optimizer import MockArgs, Optimizer8bit as BaseOptimizer8bit
 
+# how U_t is rounded to its quantization levels (see csrc/readam_quant.h)
+ROUNDING_MODES = {"nearest": 0, "prob_nudge": 1, "stochastic": 2}
+
 
 class OptimizerQuantized(BaseOptimizer8bit):
     def __init__(self, params, defaults, optim_bits=4, is_paged=False):
@@ -46,6 +49,32 @@ class OptimizerQuantized(BaseOptimizer8bit):
         self.fill_qmap()
 
         self._stats_accums = {}
+        self._cpu_philox_offset = 0
+
+    # each element draws one Philox-4x32 block (4 x 32-bit numbers) per optimizer step
+    PHILOX_INCREMENT = 4
+
+    def philox_seed_offset(self, p, config, gindex, pindex, step):
+        """
+        (seed, offset) for the Philox random numbers of the stochastic rounding modes, used like Flash Attention's
+        dropout: on CUDA they come from PyTorch's Philox generator of the parameter's device, whose offset is advanced
+        by PHILOX_INCREMENT per parameter and step, so torch.manual_seed controls the rounding and no two kernel calls
+        reuse random numbers. With an explicit `rounding_seed`, (seed, offset) depend only on (rounding_seed, parameter,
+        step) instead, e.g. to compare the CPU and CUDA paths. The CPU generator has no Philox offset, so on CPU
+        without `rounding_seed` the seed is torch.initial_seed() and the offset a counter kept by the optimizer.
+        """
+        if config["rounding_seed"] is not None:
+            seed = (config["rounding_seed"] * 1000003 + gindex * 10007 + pindex) & 0xFFFFFFFFFFFFFFFF
+            return seed, step * self.PHILOX_INCREMENT
+        if p.device.type == "cuda":
+            index = p.device.index if p.device.index is not None else torch.cuda.current_device()
+            gen = torch.cuda.default_generators[index]
+            offset = gen.get_offset()
+            gen.set_offset(offset + self.PHILOX_INCREMENT)
+            return gen.initial_seed(), offset
+        offset = self._cpu_philox_offset
+        self._cpu_philox_offset += self.PHILOX_INCREMENT
+        return torch.initial_seed(), offset
 
     def get_stats_accum(self, n, device):
         buf = self._stats_accums.get(device)
@@ -69,6 +98,9 @@ class OptimizerQuantized(BaseOptimizer8bit):
         config["min_quant_size"] = self.args.min_quant_size
         config["max_unorm"] = self.args.max_unorm
         config["skip_zeros"] = self.args.skip_zeros
+        config["rounding"] = getattr(self.args, "rounding", 0)
+        config["nudge_prob"] = getattr(self.args, "nudge_prob", 1.0)
+        config["rounding_seed"] = getattr(self.args, "rounding_seed", None)
 
         if (gindex, pindex) in self.mng.index2config:
             config.update(self.mng.index2config[(gindex, pindex)])
@@ -161,6 +193,9 @@ class Optimizer2State(OptimizerQuantized):
         max_unorm=0.0,
         skip_zeros=False,
         is_paged=False,
+        rounding="nearest",
+        nudge_prob=1.0,
+        rounding_seed=None,
     ):
         """
         Base 2-state update optimizer class for ReAdam.
@@ -194,6 +229,16 @@ class Optimizer2State(OptimizerQuantized):
                 Whether to skip zero values for sparse gradients and models to ensure correct updates.
             is_paged (`bool`, defaults to `False`):
                 Whether the optimizer is a paged optimizer or not.
+            rounding (`str`, defaults to `"nearest"`):
+                How U_t is rounded to its quantization levels. "nearest": nearest level plus the decay-regime nudge
+                of eq. 7 (paper). "prob_nudge": nearest level, nudge applied only with probability `nudge_prob`.
+                "stochastic": unbiased stochastic rounding between the two neighbouring levels, no nudge.
+            nudge_prob (`float`, defaults to 1.0):
+                Probability of the decay-regime nudge for rounding="prob_nudge".
+            rounding_seed (`int`, *optional*):
+                By default, the random numbers of "prob_nudge" and "stochastic" come from PyTorch's Philox generator
+                (torch.manual_seed controls them, as for dropout). With an int, they depend only on this seed, the
+                parameter and the step (identical on CPU and CUDA).
 
         """
         if not 0.0 <= lr:
@@ -209,6 +254,10 @@ class Optimizer2State(OptimizerQuantized):
                 raise ValueError(f"Invalid beta parameter at index {i}: {betas[i]}")
         if not 0.0 <= weight_decay:
             raise ValueError(f"Invalid weight_decay value: {weight_decay}")
+        if rounding not in ROUNDING_MODES:
+            raise ValueError(f"Invalid rounding {rounding!r}; expected one of {list(ROUNDING_MODES)}")
+        if not 0.0 <= nudge_prob <= 1.0:
+            raise ValueError(f"Invalid nudge_prob value: {nudge_prob}")
 
         defaults = dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
 
@@ -222,6 +271,9 @@ class Optimizer2State(OptimizerQuantized):
             args["min_quant_size"] = min_quant_size
             args["max_unorm"] = max_unorm
             args["skip_zeros"] = skip_zeros
+            args["rounding"] = ROUNDING_MODES[rounding]
+            args["nudge_prob"] = nudge_prob
+            args["rounding_seed"] = rounding_seed
 
             self.args = MockArgs(args)
         else:
@@ -289,6 +341,11 @@ class Optimizer2State(OptimizerQuantized):
 
         state["step"] += 1
         step = state["step"]
+        rounding_kwargs = dict(rounding=config["rounding"], nudge_prob=config["nudge_prob"])
+        if config["rounding"] != ROUNDING_MODES["nearest"]:
+            rounding_kwargs["seed"], rounding_kwargs["offset"] = self.philox_seed_offset(
+                p, config, gindex, pindex, step
+            )
 
         # import pdb; pdb.set_trace()
 
@@ -333,6 +390,7 @@ class Optimizer2State(OptimizerQuantized):
                     config["decay_ratio"],
                     gnorm_scale=1.0,
                     skip_zeros=config["skip_zeros"],
+                    **rounding_kwargs,
                 )
             elif "state2_row" in state:
                 # we think of the N-D weights as a 3D tensor with (batch, n_rows_per_batch, n_cols_per_batch); conv
@@ -370,6 +428,7 @@ class Optimizer2State(OptimizerQuantized):
                     config["decay_ratio"],
                     gnorm_scale=1.0,
                     skip_zeros=config["skip_zeros"],
+                    **rounding_kwargs,
                 )
 
 
@@ -387,6 +446,9 @@ class ReAdamW(Optimizer2State):
         args=None,
         min_quant_size=4096,
         is_paged=False,
+        rounding="nearest",
+        nudge_prob=1.0,
+        rounding_seed=None,
     ):
         """
         Base ReAdamW optimizer.
@@ -431,6 +493,9 @@ class ReAdamW(Optimizer2State):
             args,
             min_quant_size,
             is_paged=is_paged,
+            rounding=rounding,
+            nudge_prob=nudge_prob,
+            rounding_seed=rounding_seed,
         )
 
 
@@ -448,6 +513,9 @@ class ReAdamW8bit(Optimizer2State):
         args=None,
         min_quant_size=4096,
         is_paged=False,
+        rounding="nearest",
+        nudge_prob=1.0,
+        rounding_seed=None,
     ):
         """
         8-bit ReAdamW optimizer.
@@ -494,6 +562,9 @@ class ReAdamW8bit(Optimizer2State):
             args,
             min_quant_size,
             is_paged=is_paged,
+            rounding=rounding,
+            nudge_prob=nudge_prob,
+            rounding_seed=rounding_seed,
         )
 
 
@@ -511,6 +582,9 @@ class ReAdamW4bit(Optimizer2State):
         args=None,
         min_quant_size=4096,
         is_paged=False,
+        rounding="nearest",
+        nudge_prob=1.0,
+        rounding_seed=None,
     ):
         """
         4-bit ReAdamW optimizer.
@@ -557,6 +631,9 @@ class ReAdamW4bit(Optimizer2State):
             args,
             min_quant_size,
             is_paged=is_paged,
+            rounding=rounding,
+            nudge_prob=nudge_prob,
+            rounding_seed=rounding_seed,
         )
 
 
@@ -574,6 +651,9 @@ class ReAdamW2bit(Optimizer2State):
         args=None,
         min_quant_size=4096,
         is_paged=False,
+        rounding="nearest",
+        nudge_prob=1.0,
+        rounding_seed=None,
     ):
         """
         2-bit ReAdamW optimizer.
@@ -620,6 +700,9 @@ class ReAdamW2bit(Optimizer2State):
             args,
             min_quant_size,
             is_paged=is_paged,
+            rounding=rounding,
+            nudge_prob=nudge_prob,
+            rounding_seed=rounding_seed,
         )
 
 
@@ -636,6 +719,9 @@ class PagedReAdamW(Optimizer2State):
         adafactor=False,
         args=None,
         min_quant_size=4096,
+        rounding="nearest",
+        nudge_prob=1.0,
+        rounding_seed=None,
     ):
         """
         Paged ReAdamW optimizer.
@@ -675,6 +761,9 @@ class PagedReAdamW(Optimizer2State):
             args,
             min_quant_size,
             is_paged=True,
+            rounding=rounding,
+            nudge_prob=nudge_prob,
+            rounding_seed=rounding_seed,
         )
 
 
@@ -691,6 +780,9 @@ class PagedReAdamW8bit(Optimizer2State):
         adafactor=False,
         args=None,
         min_quant_size=4096,
+        rounding="nearest",
+        nudge_prob=1.0,
+        rounding_seed=None,
     ):
         """
         Paged 8-bit ReAdamW optimizer.
@@ -735,6 +827,9 @@ class PagedReAdamW8bit(Optimizer2State):
             args,
             min_quant_size,
             is_paged=True,
+            rounding=rounding,
+            nudge_prob=nudge_prob,
+            rounding_seed=rounding_seed,
         )
 
 
@@ -751,6 +846,9 @@ class PagedReAdamW4bit(Optimizer2State):
         adafactor=False,
         args=None,
         min_quant_size=4096,
+        rounding="nearest",
+        nudge_prob=1.0,
+        rounding_seed=None,
     ):
         """
         Paged 4-bit ReAdamW optimizer.
@@ -795,6 +893,9 @@ class PagedReAdamW4bit(Optimizer2State):
             args,
             min_quant_size,
             is_paged=True,
+            rounding=rounding,
+            nudge_prob=nudge_prob,
+            rounding_seed=rounding_seed,
         )
 
 
@@ -811,6 +912,9 @@ class PagedReAdamW2bit(Optimizer2State):
         adafactor=False,
         args=None,
         min_quant_size=4096,
+        rounding="nearest",
+        nudge_prob=1.0,
+        rounding_seed=None,
     ):
         """
         Paged 2-bit ReAdamW optimizer.
@@ -855,4 +959,7 @@ class PagedReAdamW2bit(Optimizer2State):
             args,
             min_quant_size,
             is_paged=True,
+            rounding=rounding,
+            nudge_prob=nudge_prob,
+            rounding_seed=rounding_seed,
         )

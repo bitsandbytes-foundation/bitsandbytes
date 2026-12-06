@@ -1229,6 +1229,10 @@ def optimizer_update_readam_1D(
     decay_ratio: float = 10.0,
     gnorm_scale: float = 1.0,
     skip_zeros=False,
+    rounding: int = 0,
+    nudge_prob: float = 1.0,
+    seed: int = 0,
+    offset: int = 0,
 ) -> None:
     is_on_gpu([p, g, state1, state2, qmap2, absmax2])
     if g.numel() >= 2**31:
@@ -1253,6 +1257,10 @@ def optimizer_update_readam_1D(
         decay_ratio,
         gnorm_scale,
         skip_zeros,
+        rounding,
+        nudge_prob,
+        seed,
+        offset,
     )
 
 
@@ -1276,6 +1284,10 @@ def optimizer_update_readam(
     decay_ratio: float = 10.0,
     gnorm_scale: float = 1.0,
     skip_zeros=False,
+    rounding: int = 0,
+    nudge_prob: float = 1.0,
+    seed: int = 0,
+    offset: int = 0,
 ) -> None:
     is_on_gpu([p, g, state1, state2_row, state2_col, state2_mean, state2_accum])
     if dims[0] >= 2**31:
@@ -1308,6 +1320,10 @@ def optimizer_update_readam(
             decay_ratio,
             gnorm_scale,
             skip_zeros,
+            rounding,
+            nudge_prob,
+            seed,
+            offset,
         )
 
         return
@@ -1329,6 +1345,10 @@ def optimizer_update_readam(
         decay_ratio,
         gnorm_scale,
         skip_zeros,
+        rounding,
+        nudge_prob,
+        seed,
+        offset,
     )
 
 
