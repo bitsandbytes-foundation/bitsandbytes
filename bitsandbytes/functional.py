@@ -4,7 +4,6 @@
 # LICENSE file in the root directory of this source tree.
 from collections.abc import Iterable
 import ctypes as ct
-import functools
 import itertools
 from math import prod
 from typing import Any, Optional
@@ -1256,80 +1255,6 @@ def optimizer_update_readam_1D(
         skip_zeros,
     )
 
-    # import pdb; pdb.set_trace()
-
-
-# Set to False to always use the unfused 2D ReAdam path (update kernel + PyTorch statistics), e.g. for benchmarking.
-READAM_FUSED = True
-# Force a tile shape / tiles-per-block for the fused kernel (None = automatic, see `readam_fused_config`).
-READAM_FUSED_TILE_ROWS: Optional[int] = None
-READAM_FUSED_K_TILES: Optional[int] = None
-
-# Tile heights of the fused kernel. A tile is tile_rows x (256 // tile_rows) * (8 // optim_bits) elements; each thread
-# owns one packed state1 byte. The relative cost reflects how well the state1 bytes of a tile row fill 32-byte sectors
-# (64 / 32 / 16 / 8 bytes per tile row), and is used to break ties between shapes that waste a similar number of threads.
-_READAM_TILE_COST = {8: 1.00, 4: 1.01, 16: 1.06, 32: 1.15}
-# Each block walks k_tiles tiles down the rows; aim for about this many rows per block (fewer column atomics).
-_READAM_ROWS_PER_BLOCK = 64
-# Shapes where even the best tile keeps fewer threads busy than this (e.g. 3x3 conv kernels) use the unfused path.
-_READAM_MIN_THREAD_UTIL = 0.25
-
-
-def _readam_tile_util(n_rows: int, n_cols: int, tile_rows: int, n_per_th: int) -> float:
-    """Fraction of the threads of a tiling that map to real elements."""
-    tile_cols = (256 // tile_rows) * n_per_th
-    return (n_rows * n_cols) / ((-(-n_rows // tile_rows) * tile_rows) * (-(-n_cols // tile_cols) * tile_cols))
-
-
-def readam_fused_supported(g: Tensor, optim_bits: int) -> bool:
-    """Whether the fused 2D ReAdam kernel can handle a gradient of this shape/device."""
-    if not (
-        READAM_FUSED
-        and g.device.type == "cuda"
-        and g.dim() >= 2
-        and g.is_contiguous()
-        and g.size(-1) % (8 // optim_bits) == 0
-    ):
-        return False
-    n_rows, n_cols, n_per_th = g.size(-2), g.size(-1), 8 // optim_bits
-    return max(_readam_tile_util(n_rows, n_cols, tr, n_per_th) for tr in _READAM_TILE_COST) >= _READAM_MIN_THREAD_UTIL
-
-
-def readam_fused_config(
-    batch: int, n_rows: int, n_cols: int, optim_bits: int, device: torch.device
-) -> tuple[int, int]:
-    """
-    Choose (tile_rows, k_tiles) for the fused 2D kernel.
-
-    tile_rows minimizes the padded (idle-thread) area of the tiling, weighted by `_READAM_TILE_COST`. k_tiles gives each
-    block about `_READAM_ROWS_PER_BLOCK` rows, and is halved while that would leave fewer than two blocks per SM.
-    """
-    n_per_th = 8 // optim_bits
-    if READAM_FUSED_TILE_ROWS is not None:
-        tile_rows = READAM_FUSED_TILE_ROWS
-    else:
-        # least idle threads, weighted by the sector efficiency of each shape; ties go to the first (8 rows)
-        tile_rows = min(
-            _READAM_TILE_COST, key=lambda tr: _READAM_TILE_COST[tr] / _readam_tile_util(n_rows, n_cols, tr, n_per_th)
-        )
-
-    if READAM_FUSED_K_TILES is not None:
-        return tile_rows, READAM_FUSED_K_TILES
-
-    tile_cols = (256 // tile_rows) * n_per_th
-    col_tiles = -(-n_cols // tile_cols)
-    row_tiles = -(-n_rows // tile_rows)
-    k_tiles = max(1, min(_READAM_ROWS_PER_BLOCK // tile_rows, row_tiles))
-    min_blocks = 2 * _multi_processor_count(device)
-    while k_tiles > 1 and col_tiles * batch * -(-row_tiles // k_tiles) < min_blocks:
-        k_tiles //= 2
-    return tile_rows, k_tiles
-
-
-@functools.cache
-def _multi_processor_count(device: torch.device) -> int:
-    return torch.cuda.get_device_properties(device).multi_processor_count
-
 
 def optimizer_update_readam(
     g: Tensor,
@@ -1337,7 +1262,11 @@ def optimizer_update_readam(
     state1: Tensor,
     state2_row: Tensor,
     state2_col: Tensor,
+    state2_mean: Tensor,
+    state2_accum: Optional[torch.Tensor],
     optim_bits: int,
+    use_fused: bool,
+    dims: tuple[int, int, int, int],
     beta1: float,
     beta2: float,
     eps: float,
@@ -1347,34 +1276,18 @@ def optimizer_update_readam(
     decay_ratio: float = 10.0,
     gnorm_scale: float = 1.0,
     skip_zeros=False,
-    state2_mean: Optional[Tensor] = None,
-    stats_scratch: Optional[Tensor] = None,
 ) -> None:
-    """
-    2D ReAdam step with the Adafactor-factored scale.
-
-    If `state2_mean` (the persistent per-slice mean of `state2_row`) and `stats_scratch` (a zero-filled float32 buffer
-    with at least `batch * (n_rows + n_cols)` elements, left zero-filled on return) are given and the shape qualifies
-    (see `readam_fused_supported`), a fused kernel updates the parameters, U_t and the row/column statistics while
-    reading the gradient only once. Otherwise the update kernel is followed by a PyTorch implementation of the
-    statistics update.
-
-    NOTE (unfused path): Here, we deliberately chose to split ReAdam's operations into (1) a custom kernel that updates weight and U (state1), and (2) a native torch
-    implementation that updates adafactor's statistics. We do this because designing a thread launch configuration that can cater to all weight shapes
-    such as lean matrices, and perform the reduction over both row and column causes thread under-utilization, requires collaborative writes across
-    thread-blocks, and needs extra memory. Overall, separating felt a more logical choice which keeps the code simple and clean, and has minimal overhead.
-    """
-    is_on_gpu([p, g, state1, state2_row, state2_col])
-    if g.numel() >= 2**31:
+    is_on_gpu([p, g, state1, state2_row, state2_col, state2_mean, state2_accum])
+    if dims[0] >= 2**31:
         raise ValueError(
             f"ReAdam kernels use 32-bit indexing and support at most 2**31 - 1 elements per tensor, got {g.numel()}"
         )
+    if use_fused:
+        # for bit-packing to work, we want each thread to operate on 8/optim_bits elements. In tiling, if they dont align, then two threads will write to the same location. For such cases, we use the slower decoupled updates
 
-    if state2_mean is not None and stats_scratch is not None and readam_fused_supported(g, optim_bits):
-        n_rows, n_cols = g.size(-2), g.size(-1)
-        batch = g.numel() // (n_rows * n_cols)
-        acc_row = stats_scratch[: batch * n_rows]
-        acc_col = stats_scratch[batch * n_rows : batch * (n_rows + n_cols)]
+        state2_accum_row = state2_accum[: dims[1] * dims[2]]
+        state2_accum_col = state2_accum[dims[1] * dims[2] : dims[1] * (dims[2] + dims[3])]
+
         torch.ops.bitsandbytes.optimizer_update_readam_fused(
             g,
             p,
@@ -1382,9 +1295,10 @@ def optimizer_update_readam(
             state2_row,
             state2_col,
             state2_mean,
-            acc_row,
-            acc_col,
+            state2_accum_row,
+            state2_accum_col,
             optim_bits,
+            dims,
             beta1,
             beta2,
             eps,
@@ -1392,8 +1306,10 @@ def optimizer_update_readam(
             lr,
             weight_decay,
             decay_ratio,
-            *readam_fused_config(batch, n_rows, n_cols, optim_bits, g.device),
+            gnorm_scale,
+            skip_zeros,
         )
+
         return
 
     torch.ops.bitsandbytes.optimizer_update_readam(
@@ -1402,7 +1318,7 @@ def optimizer_update_readam(
         state1,
         state2_row,
         state2_col,
-        state2_row.mean(dim=-2),
+        state2_mean,
         optim_bits,
         beta1,
         beta2,
@@ -1414,26 +1330,6 @@ def optimizer_update_readam(
         gnorm_scale,
         skip_zeros,
     )
-
-    # import pdb; pdb.set_trace()
-
-    # updating adafactor's statistics. (borrowed from: https://github.com/pytorch/pytorch/blob/v2.14.0/torch/optim/_adafactor.py)
-    one_minus_beta2 = 1 - beta2
-    # Accumulate in fp32: in fp16 the squared row norm overflows for norms > 256, and lerp_ into the fp32 state buffers
-    # needs a fp32 operand.
-    state2_row.lerp_(
-        torch.linalg.vector_norm(g, dim=-1, keepdim=True, dtype=torch.float32).square_().div_(g.size(-1)),
-        one_minus_beta2,
-    )
-    state2_col.lerp_(
-        torch.linalg.vector_norm(g, dim=-2, keepdim=True, dtype=torch.float32).square_().div_(g.size(-2)),
-        one_minus_beta2,
-    )
-    if state2_mean is not None:
-        # keep the persistent mean in sync so that switching between the fused and unfused paths stays consistent
-        state2_mean.copy_(state2_row.mean(dim=-2))
-
-    # import pdb; pdb.set_trace()
 
 
 @deprecated("This function is deprecated and will be removed in a future release.", category=FutureWarning)

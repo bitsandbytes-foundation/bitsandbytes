@@ -38,22 +38,20 @@ class OptimizerQuantized(BaseOptimizer8bit):
             "state2",  # fallback buffer for storing full S_t for 1D params where adafactor factorization is not possible
             "state2_row",  # buffer for row sum of adafactor compressed second moment
             "state2_col",  # buffer for column sum of adafactor compressed second moment
-            "state2_mean",  # mean of state2_row per 2D slice (kept up to date by the fused kernel)
+            "state2_mean",  # buffer for the mean used as denominator in adafactor compression
             "absmax2",
             "unorm_vec",  # update norm scales
         }
 
         self.fill_qmap()
 
-        # zero-filled float32 scratch per device for the fused 2D kernel's row/column accumulators. Shared by all
-        # parameters: the kernels run in order on one stream and the finalize kernel re-zeroes it after each use.
-        self._stats_scratch = {}
+        self._stats_accums = {}
 
-    def get_stats_scratch(self, device, numel):
-        buf = self._stats_scratch.get(device)
-        if buf is None or buf.numel() < numel:
-            buf = torch.zeros(numel, dtype=torch.float32, device=device)
-            self._stats_scratch[device] = buf
+    def get_stats_accum(self, n, device):
+        buf = self._stats_accums.get(device)
+        if buf is None or buf.numel() < n:
+            buf = torch.zeros(n, dtype=torch.float32, device=device)
+            self._stats_accums[device] = buf
         return buf
 
     def fill_qmap(self):
@@ -83,8 +81,23 @@ class OptimizerQuantized(BaseOptimizer8bit):
 
         return config
 
-    def get_state_buffer(self, p, dtype=torch.float32, optim_bits=8, factor=None):
-        shape = list(p.shape)
+    @staticmethod
+    def factored_shape(shape):
+        """
+        Shape that the Adafactor-style factorization of S works on: (..., n_rows, n_cols), factored over the last two dims.
+
+        Factoring stores (n_rows + n_cols + 1) fp32 values per n_rows x n_cols matrix. For conv kernels
+        (out, in, kh, kw) the trailing kh x kw matrices are tiny (3x3: 7/9 fp32 per element, ~25 bits/param), so those
+        tensors are factored as one (out, in*kh*kw) matrix instead. Batched matrices with large trailing dims
+        (e.g. MoE experts (E, out, in)) keep the per-matrix factorization.
+        """
+        shape = tuple(shape)
+        if len(shape) > 2 and shape[-2] * shape[-1] < 1024:
+            return (shape[0], prod(shape[1:]))
+        return shape
+
+    def get_state_buffer(self, p, dtype=torch.float32, optim_bits=8, factor=None, shape=None):
+        shape = list(p.shape if shape is None else shape)
         if factor is None:
             if dtype == torch.uint8:
                 # For state1, when we use 2/4 bits, we need to pack them into 8 bits (uint8). The size of unified memory needs to be updated accordingly.
@@ -93,6 +106,9 @@ class OptimizerQuantized(BaseOptimizer8bit):
         elif factor == "row":
             shape[-1] = 1
         elif factor == "col":
+            shape[-2] = 1
+        elif factor == "all":
+            shape[-1] = 1
             shape[-2] = 1
         else:
             raise ValueError(f"Invalid factor value: {factor}")
@@ -224,15 +240,20 @@ class Optimizer2State(OptimizerQuantized):
         state["step"] = 0
 
         if p.numel() >= config["min_quant_size"]:
-            state["state1"] = self.get_state_buffer(p, dtype=torch.uint8, optim_bits=config["optim_bits"])
-
             if (p.dim() > 1) and config["adafactor"]:
-                # do adafactor compression only if the param is not 1D and has size greater than the minimum size required for quantization
-                # TODO (darshan): In theory, these row/column stats can be quantized, but the memory gain is very marginal with additional compute overhead, and is not worth the effort.
-                state["state2_row"] = self.get_state_buffer(p, dtype=torch.float32, factor="row")
-                state["state2_col"] = self.get_state_buffer(p, dtype=torch.float32, factor="col")
-                state["state2_mean"] = torch.zeros_like(state["state2_row"].mean(dim=-2))
+                # all buffers use the factored shape: state1 is bit-packed along its last dim, which must match the
+                # n_cols the kernels see
+                fshape = self.factored_shape(p.shape)
+                state["state1"] = self.get_state_buffer(
+                    p, dtype=torch.uint8, optim_bits=config["optim_bits"], shape=fshape
+                )
+                state["state2_row"] = self.get_state_buffer(p, dtype=torch.float32, factor="row", shape=fshape)
+                state["state2_col"] = self.get_state_buffer(p, dtype=torch.float32, factor="col", shape=fshape)
+                state["state2_mean"] = self.get_state_buffer(p, dtype=torch.float32, factor="all", shape=fshape)
             else:
+                state["state1"] = self.get_state_buffer(p, dtype=torch.uint8, optim_bits=config["optim_bits"])
+
+                # TODO: Introduce 4 bit LPMM style quantization for state2 instead of 8-bit to further reduce memory.
                 if state["step"] == 0:
                     if "udynamic" not in self.name2qmap:
                         self.fill_qmap()
@@ -314,18 +335,32 @@ class Optimizer2State(OptimizerQuantized):
                     skip_zeros=config["skip_zeros"],
                 )
             elif "state2_row" in state:
-                if "state2_mean" not in state:
-                    # state loaded from a checkpoint written before state2_mean existed
-                    state["state2_mean"] = state["state2_row"].mean(dim=-2)
-                n_rows, n_cols = grad.size(-2), grad.size(-1)
-                batch = grad.numel() // (n_rows * n_cols)
+                # we think of the N-D weights as a 3D tensor with (batch, n_rows_per_batch, n_cols_per_batch); conv
+                # kernels are viewed as one (out, in*kh*kw) matrix (see factored_shape). p and grad are contiguous
+                # (above), so the views share their memory and the kernels update p in place.
+                fshape = self.factored_shape(p.shape)
+                grad = grad.view(fshape)
+                p_view = p.data.view(fshape)
+                n, n_rows_per_batch, n_cols_per_batch = grad.numel(), grad.size(-2), grad.size(-1)
+
+                n_batch = grad.numel() // (n_rows_per_batch * n_cols_per_batch)
+
+                # Fused kernel works only for CUDA.
+                used_fused = (n_cols_per_batch % (8 // config["optim_bits"]) == 0) and grad.is_cuda
+
                 F.optimizer_update_readam(
                     grad,
-                    p,
+                    p_view,
                     state["state1"],
                     state["state2_row"],
                     state["state2_col"],
+                    state["state2_mean"],
+                    self.get_stats_accum(n_batch * (n_rows_per_batch + n_cols_per_batch), p.device)
+                    if used_fused
+                    else None,
                     config["optim_bits"],
+                    used_fused,
+                    (n, n_batch, n_rows_per_batch, n_cols_per_batch),
                     config["betas"][0],
                     config["betas"][1],
                     config["eps"],
@@ -335,8 +370,6 @@ class Optimizer2State(OptimizerQuantized):
                     config["decay_ratio"],
                     gnorm_scale=1.0,
                     skip_zeros=config["skip_zeros"],
-                    state2_mean=state["state2_mean"],
-                    stats_scratch=self.get_stats_scratch(grad.device, batch * (n_rows + n_cols)),
                 )
 
 

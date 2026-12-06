@@ -1323,6 +1323,20 @@ def _optimizer_update_readam_impl(
             ct.c_int32(g.size(-1)),
         )
 
+    # updating adafactor's statistics. (borrowed from: https://github.com/pytorch/pytorch/blob/v2.14.0/torch/optim/_adafactor.py)
+    one_minus_beta2 = 1 - beta2
+    # Accumulate in fp32: in fp16 the squared row norm overflows for norms > 256, and lerp_ into the fp32 state buffers
+    # needs a fp32 operand.
+    state2_row.lerp_(
+        torch.linalg.vector_norm(g, dim=-1, keepdim=True, dtype=torch.float32).square_().div_(g.size(-1)),
+        one_minus_beta2,
+    )
+    state2_col.lerp_(
+        torch.linalg.vector_norm(g, dim=-2, keepdim=True, dtype=torch.float32).square_().div_(g.size(-2)),
+        one_minus_beta2,
+    )
+    state2_mean.copy_(state2_row.mean(dim=-2, keepdim=True))
+
 
 def _optimizer_update_readam_fused_impl(
     g: torch.Tensor,
@@ -1331,9 +1345,10 @@ def _optimizer_update_readam_fused_impl(
     state2_row: torch.Tensor,
     state2_col: torch.Tensor,
     state2_mean: torch.Tensor,
-    acc_row: torch.Tensor,
-    acc_col: torch.Tensor,
+    state2_accum_row: torch.Tensor,
+    state2_accum_col: torch.Tensor,
     optim_bits: int,
+    dims: tuple[int, int, int, int],
     beta1: float,
     beta2: float,
     eps: float,
@@ -1341,22 +1356,25 @@ def _optimizer_update_readam_fused_impl(
     lr: float,
     weight_decay: float,
     decay_ratio: float,
-    tile_rows: int,
-    k_tiles: int,
+    gnorm_scale: float,
+    skip_zeros=False,
 ) -> None:
+    optimizer_fns = (
+        lib.creadam_fused_grad_fp32,
+        lib.creadam_fused_grad_fp16,
+        lib.creadam_fused_grad_bf16,
+    )
+
     if g.dtype == torch.float32:
-        optimizer_fn = lib.creadam_fused_grad_fp32
+        optimizer_fn = optimizer_fns[0]
     elif g.dtype == torch.float16:
-        optimizer_fn = lib.creadam_fused_grad_fp16
+        optimizer_fn = optimizer_fns[1]
     elif g.dtype == torch.bfloat16:
-        optimizer_fn = lib.creadam_fused_grad_bf16
+        optimizer_fn = optimizer_fns[2]
     else:
         raise ValueError(
             f"Unsupported gradient dtype: {g.dtype}. Supported dtypes: torch.float32, torch.float16, torch.bfloat16"
         )
-
-    n_rows, n_cols = g.size(-2), g.size(-1)
-    batch = g.numel() // (n_rows * n_cols)
 
     with _cuda_device_of(g):
         optimizer_fn(
@@ -1366,8 +1384,8 @@ def _optimizer_update_readam_fused_impl(
             get_ptr(state2_row),
             get_ptr(state2_col),
             get_ptr(state2_mean),
-            get_ptr(acc_row),
-            get_ptr(acc_col),
+            get_ptr(state2_accum_row),
+            get_ptr(state2_accum_col),
             ct.c_int32(optim_bits),
             ct.c_float(beta1),
             ct.c_float(beta2),
@@ -1376,11 +1394,12 @@ def _optimizer_update_readam_fused_impl(
             ct.c_float(lr),
             ct.c_float(weight_decay),
             ct.c_float(decay_ratio),
-            ct.c_int32(batch),
-            ct.c_int32(n_rows),
-            ct.c_int32(n_cols),
-            ct.c_int32(tile_rows),
-            ct.c_int32(k_tiles),
+            ct.c_float(gnorm_scale),
+            ct.c_bool(skip_zeros),
+            ct.c_int32(dims[0]),  # n
+            ct.c_int32(dims[1]),  # n_batch
+            ct.c_int32(dims[2]),  # n_rows_per_batch
+            ct.c_int32(dims[3]),  # n_cols_per_batch
         )
 
 

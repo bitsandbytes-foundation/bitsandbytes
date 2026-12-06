@@ -1491,7 +1491,7 @@ __launch_bounds__(256, 3) __global__ void kOptimizerStaticReadam1D(
 
         new_local_abs_max2 = -FLT_MAX;
 
-//  update: 2.48/1.57 -> 2.51/1.60
+        //  update: 2.48/1.57 -> 2.51/1.60
 #pragma unroll N_PER_TH
         for (unsigned int j = 0; j < N_PER_TH; j++) {
             if (!isnan((float)g_vals[j]) && !isinf((float)g_vals[j])) {
@@ -1508,7 +1508,7 @@ __launch_bounds__(256, 3) __global__ void kOptimizerStaticReadam1D(
 
                     float denom = sqrtf(1.0f - bt + (bt * z_val * z_val));
 
-                    s1_vals[j] = __fdividef(((1.0f - at) * s1_vals[j]) + (at * z_val), denom + eps);
+                    s1_vals[j] = __fdividef(s1_vals[j] + (at * (z_val - s1_vals[j])), denom + eps);
                     s2_vals[j] = (s2_vals[j] == 0.0f) ? (sqrtf(bt) * fabsf(g_vals[j])) : (s2_vals[j] * denom);
 
                     s1_in_decay[j] = (fabsf(s1_vals[j]) > (fabsf(z_val) * decay_ratio));
@@ -1537,7 +1537,7 @@ __launch_bounds__(256, 3) __global__ void kOptimizerStaticReadam1D(
 
         __syncthreads();
 
-//  reduce: 2.67/1.69 -> 2.67/1.70
+        //  reduce: 2.67/1.69 -> 2.67/1.70
 #pragma unroll N_PER_TH
         for (unsigned int j = 0; j < N_PER_TH; j++) {
             if (!isnan((float)g_vals[j]) && !isinf((float)g_vals[j])) {
@@ -1570,7 +1570,7 @@ __launch_bounds__(256, 3) __global__ void kOptimizerStaticReadam(
     T* p, T* __restrict__ const g, unsigned char* state1, float* __restrict__ const state2_row,
     float* __restrict__ const state2_col, float* __restrict__ const state2_mean, const float beta1, const float beta2,
     const float eps, const int step, const float lr, float weight_decay, float decay_ratio, const float gnorm_scale,
-    const bool skip_zeros, const int n, const int n_rows, const int n_cols, const int stride_full
+    const bool skip_zeros, const int n, const int n_rows, const int n_cols, const int stride_batch
 ) {
     constexpr int N_PER_TH = 8 / OPTIMIZER_BITS;
     constexpr int BLOCK_SIZE = NUM_THREADS * N_PER_TH;
@@ -1598,11 +1598,16 @@ __launch_bounds__(256, 3) __global__ void kOptimizerStaticReadam(
 
     // TODO (darshan): For ampere/hopper architectures, here we could use cp.async instructions to hide the memory
     // latencies behind computations.
-    typedef bnb_cub::BlockLoad<T, NUM_THREADS, N_PER_TH, bnb_cub::BLOCK_LOAD_WARP_TRANSPOSE> LoadT;
-    typedef bnb_cub::BlockStore<T, NUM_THREADS, N_PER_TH, bnb_cub::BLOCK_STORE_WARP_TRANSPOSE> StoreT;
 
-    typedef bnb_cub::BlockLoad<unsigned char, NUM_THREADS, 1, bnb_cub::BLOCK_LOAD_WARP_TRANSPOSE> LoadCharPacked;
-    typedef bnb_cub::BlockStore<unsigned char, NUM_THREADS, 1, bnb_cub::BLOCK_STORE_WARP_TRANSPOSE> StoreCharPacked;
+    // for N_PER_TH == 1, there is no need for the warp transpose and memory reads become coalasced automatically.
+    constexpr auto LOAD_ALGO = N_PER_TH == 1 ? bnb_cub::BLOCK_LOAD_DIRECT : bnb_cub::BLOCK_LOAD_WARP_TRANSPOSE;
+    constexpr auto STORE_ALGO = N_PER_TH == 1 ? bnb_cub::BLOCK_STORE_DIRECT : bnb_cub::BLOCK_STORE_WARP_TRANSPOSE;
+
+    typedef bnb_cub::BlockLoad<T, NUM_THREADS, N_PER_TH, LOAD_ALGO> LoadT;
+    typedef bnb_cub::BlockStore<T, NUM_THREADS, N_PER_TH, STORE_ALGO> StoreT;
+
+    typedef bnb_cub::BlockLoad<unsigned char, NUM_THREADS, 1, bnb_cub::BLOCK_LOAD_DIRECT> LoadCharPacked;
+    typedef bnb_cub::BlockStore<unsigned char, NUM_THREADS, 1, bnb_cub::BLOCK_STORE_DIRECT> StoreCharPacked;
 
     __shared__ union {
         typename LoadT::TempStorage loadh;
@@ -1615,7 +1620,7 @@ __launch_bounds__(256, 3) __global__ void kOptimizerStaticReadam(
 
     for (unsigned int i = base_idx; i < n_full; i += gridDim.x * BLOCK_SIZE) {
         const int thread_base_idx = i + (threadIdx.x * N_PER_TH);
-        int batch_idx = thread_base_idx / stride_full;
+        int batch_idx = thread_base_idx / stride_batch;
         int state2_row_idx =
             thread_base_idx /
             n_cols; // simplifying the calculations leads to this simple formula to find start idx of row.
@@ -1643,7 +1648,7 @@ __launch_bounds__(256, 3) __global__ void kOptimizerStaticReadam(
         LoadT(temp_storage.loadh).Load(&(p[i]), p_vals, valid_items, (T)0.0f);
         __syncthreads();
 
-//  update: 2.48/1.57 -> 2.51/1.60
+        //  update: 2.48/1.57 -> 2.51/1.60
 #pragma unroll N_PER_TH
         for (unsigned int j = 0; j < N_PER_TH; j++) {
             if (j > 0) {
@@ -1665,6 +1670,8 @@ __launch_bounds__(256, 3) __global__ void kOptimizerStaticReadam(
             // padding elements (beyond n) are never stored, so they are treated like invalid gradients here
             if (thread_base_idx + (int)j < n && !isnan((float)g_vals[j]) && !isinf((float)g_vals[j])) {
                 s1_vals[j] = dequantize_update<OPTIMIZER_BITS>(c1s[0], j, eps);
+                float g_f = (float)g_vals[j];
+                g_f *= gnorm_scale;
 
                 if (step == 1) {
                     // U_1 = sign(G_1), with sign(0) = 0 so that coordinates without gradient do not move
@@ -1685,7 +1692,7 @@ __launch_bounds__(256, 3) __global__ void kOptimizerStaticReadam(
                     z_val = __fdividef(g_vals[j], s2_val + eps);
 
                     s1_vals[j] = __fdividef(
-                        ((1.0f - at) * s1_vals[j]) + (at * z_val), sqrtf(1 - bt + (bt * z_val * z_val)) + eps
+                        s1_vals[j] + (at * (z_val - s1_vals[j])), sqrtf(1 - bt + (bt * z_val * z_val)) + eps
                     );
                     s1_in_decay[j] = (fabsf(s1_vals[j]) > (fabsf(z_val) * decay_ratio));
                 }
@@ -1700,7 +1707,7 @@ __launch_bounds__(256, 3) __global__ void kOptimizerStaticReadam(
             }
         }
 
-//  reduce: 2.67/1.69 -> 2.67/1.70
+        //  reduce: 2.67/1.69 -> 2.67/1.70
 #pragma unroll N_PER_TH
         for (unsigned int j = 0; j < N_PER_TH; j++) {
             if (!isnan((float)g_vals[j]) && !isinf((float)g_vals[j])) {
@@ -1722,192 +1729,265 @@ __launch_bounds__(256, 3) __global__ void kOptimizerStaticReadam(
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// Fused 2D ReAdam step (Algorithm 1 with the factored scale), in two kernels:
-//
-//   kOptimizerStaticReadamFused  : reads r_{t-1}, c_{t-1}, mean(r_{t-1}) and U_{t-1}; updates p and U_t; and
-//   accumulates
-//                                  the row and column sums of G_t^2 into the scratch buffers acc_row / acc_col.
-//   kReadamFinalizeStats         : r_t = beta2 * r_{t-1} + (1 - beta2) * acc_row / n_cols (same for c_t with n_rows),
-//                                  mean_t = mean(r_t) per batch slice, and re-zeroes acc_row / acc_col.
-//
-// The new sums go to separate accumulators so that every block of the first kernel reads consistent t-1 statistics.
-//
-// Layout: the tensor is viewed as `batch` slices of n_rows x n_cols. A block of 256 threads covers a tile of
-// TILE_ROWS x TILE_COLS elements, TILE_COLS = (256 / TILE_ROWS) * N_PER_TH: thread t owns tile row t / THREADS_PER_ROW
-// and N_PER_TH consecutive columns, i.e. exactly one packed byte of state1 (requires n_cols % N_PER_TH == 0, which
-// keeps rows byte-aligned in the flat packed state1 layout). Each block processes `k_tiles` tiles stacked down the rows
-// of one batch slice, so the thread's columns stay the same and the column partial sums stay in registers:
-//   - row sums: logical-warp reduction over the threads of a tile row -> one atomic per row per tile (two for
-//     TILE_ROWS = 4 on 32-wide warps, whose 64-thread rows span two warps),
-//   - column sums: registers across the k_tiles tiles, a shared-memory reduction over the tile rows at the end ->
-//     one atomic per column per block.
-// TILE_ROWS = 4 / 8 give full 32-byte sectors for the state1 bytes of a tile row, 16 / 32 suit narrow matrices.
-//
-// Non-finite gradients are skipped (treated as 0) in the statistics so a single NaN/Inf cannot poison r and c.
-// Float atomics make the statistics non-deterministic in the last bits from run to run.
-// ---------------------------------------------------------------------------------------------------------------------
-template <typename T, int OPTIMIZER_BITS, int TILE_ROWS>
-__launch_bounds__(256, 3) __global__ void kOptimizerStaticReadamFused(
-    T* __restrict__ const p, T* __restrict__ const g, unsigned char* __restrict__ const state1,
-    float* __restrict__ const state2_row, float* __restrict__ const state2_col, float* __restrict__ const state2_mean,
-    float* __restrict__ const acc_row, float* __restrict__ const acc_col, const float beta1, const float beta2,
-    const float eps, const int step, const float lr, const float weight_decay, const float decay_ratio, const int batch,
-    const int n_rows, const int n_cols, const int k_tiles
+// ADVISORY: This kernel is a lot more trickier than the previous one, especially the indexing.
+// I have tried my best to add comments as much as possible to make it readable. :)
+template <typename T, int OPTIMIZER_BITS, int NUM_THREADS, int N_ROWS_PER_TILE>
+__launch_bounds__(NUM_THREADS, 3) __global__ void kOptimizerStaticReadamFused(
+    T* p, T* __restrict__ const g, unsigned char* state1, float* __restrict__ const state2_row,
+    float* __restrict__ const state2_col, float* __restrict__ const state2_mean, float* state2_accum_row,
+    float* state2_accum_col, const float beta1, const float beta2, const float eps, const int step, const float lr,
+    float weight_decay, float decay_ratio, const float gnorm_scale, const bool skip_zeros, const int n,
+    const int n_batch, const int n_rows_per_batch, const int n_cols_per_batch, const int n_tileblocks_per_batch,
+    const int n_rows_per_tileblock, const int stride_batch, const int stride_tile_per_tileblock, const int k_tiles
 ) {
-    constexpr int NUM_THREADS = 256;
-    constexpr int N_PER_TH = 8 / OPTIMIZER_BITS;
-    constexpr int THREADS_PER_ROW = NUM_THREADS / TILE_ROWS;
-    constexpr int TILE_COLS = THREADS_PER_ROW * N_PER_TH;
-    constexpr int LOGICAL_WARP = THREADS_PER_ROW < BNB_WARP_SIZE ? THREADS_PER_ROW : BNB_WARP_SIZE;
-    static_assert(NUM_THREADS % TILE_ROWS == 0, "TILE_ROWS must divide the block size");
 
-    typedef bnb_cub::WarpReduce<float, LOGICAL_WARP> RowReduce;
-    __shared__ typename RowReduce::TempStorage row_storage[NUM_THREADS / LOGICAL_WARP];
-    __shared__ float smem_col[TILE_COLS];
+    // Thread-block specific constants
+    // number of elements getting packed into 1 byte, hence being handled by 1 thread.
+    constexpr int N_PER_TH = 8 / OPTIMIZER_BITS;
+    // given 256 threads, and N_ROWS_PER_TILE, how many columns does the tile span?
+    constexpr int N_COLS_PER_TILE = (NUM_THREADS / N_ROWS_PER_TILE);
+    // total number of elements in 1 row of the tile
+    constexpr int N_ELEMS_PER_TILE_ROW = N_COLS_PER_TILE * N_PER_TH;
+    // index representing the zero value in our quantization of state1.
+    constexpr int ZERO_IND = 1 << (OPTIMIZER_BITS - 1);
+
+    // within the current tile, what is the row and column index for the current thread? Threads within a threadblock
+    // are organized into a tile of [N_ROWS_PER_TILE, N_COLS_PER_TILE] and these idxs tell us exactly which row/column
+    // the current thread handles. Here, prefix t_ indicates that the values are within the boundaries of the current
+    // tile.
+    const int t_row_idx = threadIdx.x / N_COLS_PER_TILE;
+    const int t_col_idx = threadIdx.x % N_COLS_PER_TILE;
+    const int t_col_elems_processed = t_col_idx * N_PER_TH;
 
     const float at = __fdividef(1.0f - beta1, 1.0f - __powf(beta1, step));
     const float beta2_tprev = 1.0f - __powf(beta2, step - 1);
     const float bt = __fdividef(1.0f - beta2, 1.0f - __powf(beta2, step));
     const float eps_sq = eps * eps;
 
-    const int local_row = threadIdx.x / THREADS_PER_ROW;
-    const int local_col = (threadIdx.x % THREADS_PER_ROW) * N_PER_TH;
-    const int col0 = blockIdx.x * TILE_COLS + local_col;
-    // n_cols % N_PER_TH == 0, so either all N_PER_TH columns of this thread exist or none does.
-    const bool col_valid = col0 < n_cols;
-
-    const int rows_per_group = TILE_ROWS * k_tiles;
-    const int groups_per_slice = (n_rows + rows_per_group - 1) / rows_per_group;
-    const int num_groups = batch * groups_per_slice;
-
-    float col_prev[N_PER_TH];
-    float col_acc[N_PER_TH];
+    unsigned char c1s[1]; // each thread always handles one value from state1, which contains bit packed values for
+                          // N_PER_TH number of elements.
+    T g_vals[N_PER_TH];
+    T p_vals[N_PER_TH];
+    float z_val = 0.0f;
     float s1_vals[N_PER_TH];
     bool s1_in_decay[N_PER_TH];
+    float s2_row_val;
+    float s2_col_vals[N_PER_TH];
+    float s2_accum_row_val;
+    float s2_accum_col_vals[N_PER_TH];
+    float s2_val;
 
-    // grid-stride over (batch slice, row group); a block never mixes batch slices, so its column sums belong to one
-    // slice of acc_col.
-    for (int group = blockIdx.y; group < num_groups; group += gridDim.y) {
-        const int b = group / groups_per_slice;
-        const int group_row0 = (group % groups_per_slice) * rows_per_group;
-        const float mean_prev = state2_mean[b];
+    // Because our thread configuration ensures that columns are not looped over, we can compute many of column's
+    // information upfront. Here, prefix b_ indicates that the values are within the boundaries of the current batch.
+    // starting index for the current tileblock within the batch along the column.
+    const int b_base_col_idx = blockIdx.x * N_ELEMS_PER_TILE_ROW;
 
-        for (int i = threadIdx.x; i < TILE_COLS; i += NUM_THREADS)
-            smem_col[i] = 0.0f;
-#pragma unroll
+    // TODO (darshan): For ampere/hopper architectures, here we could use cp.async instructions to hide the memory
+    // latencies behind computations.
+
+    // for N_PER_TH == 1, there is no need for the warp transpose and memory reads become coalasced automatically.
+    constexpr auto LOAD_ALGO = N_PER_TH == 1 ? bnb_cub::WARP_LOAD_DIRECT : bnb_cub::WARP_LOAD_TRANSPOSE;
+    constexpr auto STORE_ALGO = N_PER_TH == 1 ? bnb_cub::WARP_STORE_DIRECT : bnb_cub::WARP_STORE_TRANSPOSE;
+
+    typedef bnb_cub::WarpLoad<T, N_PER_TH, LOAD_ALGO, N_COLS_PER_TILE> LoadT;
+    typedef bnb_cub::WarpStore<T, N_PER_TH, STORE_ALGO, N_COLS_PER_TILE> StoreT;
+
+    typedef bnb_cub::WarpLoad<unsigned char, 1, bnb_cub::WARP_LOAD_DIRECT, N_COLS_PER_TILE> LoadCharPacked;
+    typedef bnb_cub::WarpStore<unsigned char, 1, bnb_cub::WARP_STORE_DIRECT, N_COLS_PER_TILE> StoreCharPacked;
+
+    typedef bnb_cub::WarpReduce<float, N_COLS_PER_TILE> RowReduce;
+    __shared__ typename RowReduce::TempStorage row_reduce[N_ROWS_PER_TILE];
+    __shared__ float smem_accum_col[N_ELEMS_PER_TILE_ROW];
+
+    __shared__ union {
+        typename LoadT::TempStorage loadh;
+        typename StoreT::TempStorage storeh;
+        typename LoadCharPacked::TempStorage loadcpacked;
+        typename StoreCharPacked::TempStorage storecpacked;
+    } temp_storage[N_ROWS_PER_TILE];
+
+    // this is the batch dimension.
+    for (int z = blockIdx.z; z < n_batch; z += gridDim.z) {
+        // since the overall mean in adafactor remains same for all positions within a batch, we can load it here.
+        const float s2_mean_val = __ldg(&state2_mean[z]);
+
+        // starting index for the column sum of the current columns.
+        const int s2_col_base_idx = z * n_cols_per_batch + b_base_col_idx + t_col_elems_processed;
+        const int valid_items_col_warp = n_cols_per_batch - b_base_col_idx;
+        const int valid_items_col = valid_items_col_warp - t_col_elems_processed;
+
+// since all tiles within the tile block span vertically, the columns remain the same and we can simply load the
+// column stats here and reuse.
+#pragma unroll N_PER_TH
         for (int j = 0; j < N_PER_TH; j++) {
-            col_acc[j] = 0.0f;
-            col_prev[j] = col_valid ? state2_col[b * n_cols + col0 + j] : 0.0f;
+            s2_col_vals[j] = ((valid_items_col - j) > 0) ? __ldg(&state2_col[s2_col_base_idx + j]) : 0.0f;
+
+            // similarly, we can do the zero-initialization for the accumulators as well.
+            s2_accum_col_vals[j] = 0.0f;
         }
 
-        for (int k = 0; k < k_tiles; k++) {
-            const int row = group_row0 + k * TILE_ROWS + local_row; // row within the batch slice
-            float row_part = 0.0f;
+        // this is the tileblock dimension. This will loop over multiple tile blocks if the indexing range
+        // for the grid is exceeded.
+        for (int y = blockIdx.y; y < n_tileblocks_per_batch; y += gridDim.y) {
 
-            if (col_valid && row < n_rows) {
-                const int slice_row = b * n_rows + row;
-                const float row_prev = state2_row[slice_row];
-                const int64_t base = (int64_t)slice_row * n_cols + col0;
-                const unsigned char packed = state1[base / N_PER_TH];
+            // index for the row sum relevant to the thread from the current tileblock.
+            const int b_base_row_idx = y * n_rows_per_tileblock + t_row_idx;
+            int s2_row_idx = z * n_rows_per_batch + b_base_row_idx;
+            int valid_items_row = n_rows_per_batch - b_base_row_idx;
 
-#pragma unroll
+            int64_t base_idx = (int64_t)z * stride_batch + (int64_t)b_base_row_idx * n_cols_per_batch + b_base_col_idx;
+
+            for (int tile = 0; tile < k_tiles; tile++) {
+                // once the tile being processed is fixed, each thread will have exactly 1 row value it needs for its
+                // computations.
+                s2_row_val = (valid_items_row > 0) ? __ldg(&state2_row[s2_row_idx]) : 0.0f;
+
+                const int valid_items = (valid_items_row > 0) ? valid_items_col_warp : 0;
+                const int valid_items_packed = (valid_items + N_PER_TH - 1) / N_PER_TH;
+
+                const int64_t base_idx_packed = base_idx / N_PER_TH;
+
+                LoadT(temp_storage[t_row_idx].loadh).Load(&(g[base_idx]), g_vals, valid_items, (T)0.0f);
+                __syncwarp();
+                LoadCharPacked(temp_storage[t_row_idx].loadcpacked)
+                    .Load(&(state1[base_idx_packed]), c1s, valid_items_packed, ZERO_IND);
+                // dont need syncwarp here since loadcharpacked loads the data directly
+                LoadT(temp_storage[t_row_idx].loadh).Load(&(p[base_idx]), p_vals, valid_items, (T)0.0f);
+                __syncwarp();
+
+                s2_accum_row_val = 0.0f;
+
+#pragma unroll N_PER_TH
                 for (int j = 0; j < N_PER_TH; j++) {
-                    const float g_f = (float)g[base + j];
-                    const bool finite = !isnan(g_f) && !isinf(g_f);
-                    if (finite) {
+                    float g_f = (float)g_vals[j];
+
+                    if (!isnan(g_f) && !isinf(g_f)) {
+                        s1_vals[j] = dequantize_update<OPTIMIZER_BITS>(c1s[0], j, eps);
+
+                        g_f *= gnorm_scale;
+
                         if (step == 1) {
-                            // U_1 = sign(G_1) with sign(0) = 0
+                            // U_1 = sign(G_1), with sign(0) = 0 so that coordinates without gradient do not move
+                            // (matches Adam, where M_1 = 0 for those coordinates).
                             s1_vals[j] = (float)((g_f > 0.0f) - (g_f < 0.0f));
                             s1_in_decay[j] = false;
                         } else {
-                            // S_{t-1} from the bias-corrected rank-1 reconstruction (Algorithm 1, lines 8-10)
-                            float s2_val = __fdividef(row_prev * col_prev[j], mean_prev + eps_sq);
+                            // Here, we use the equations from algorithm 2 of the original Adafactor paper to
+                            // reconstruct state2. We do not use any advanced update clipping mechanisms that the
+                            // original paper proposes in section 6.
+                            s2_val = __fdividef(
+                                s2_row_val * s2_col_vals[j], s2_mean_val + eps_sq
+                            ); // pytorch adafactor implementation uses eps1 instead of eps^2, which is passed as
+                               // additional
+                            // argument.
                             s2_val = sqrtf(__fdividef(s2_val, beta2_tprev));
-                            const float z_val = __fdividef(g_f, s2_val + eps);
-                            const float u_prev = dequantize_update<OPTIMIZER_BITS>(packed, j, eps);
+
+                            z_val = __fdividef(g_f, s2_val + eps);
+
+                            // lerp for numerator
                             s1_vals[j] = __fdividef(
-                                ((1.0f - at) * u_prev) + (at * z_val), sqrtf(1.0f - bt + (bt * z_val * z_val)) + eps
+                                (s1_vals[j]) + (at * (z_val - s1_vals[j])), sqrtf(1 - bt + (bt * z_val * z_val)) + eps
                             );
                             s1_in_decay[j] = (fabsf(s1_vals[j]) > (fabsf(z_val) * decay_ratio));
                         }
-                        const float g2 = g_f * g_f;
-                        col_acc[j] += g2;
-                        row_part += g2;
+
+                        const float g_sq = g_f * g_f;
+                        s2_accum_col_vals[j] += g_sq;
+                        s2_accum_row_val += g_sq;
+
+                        p_vals[j] = (T)(((float)p_vals[j]) - lr * s1_vals[j]);
+
                     } else {
                         s1_vals[j] = 0.0f;
                         s1_in_decay[j] = false;
                     }
 
-                    float p_f = (float)p[base + j];
-                    if (finite)
-                        p_f -= lr * s1_vals[j];
                     if (weight_decay > 0.0f)
-                        p_f *= (1.0f - (lr * weight_decay));
-                    p[base + j] = (T)p_f;
+                        p_vals[j] = ((float)p_vals[j]) * (1.0f - (lr * weight_decay));
                 }
 
-                state1[base / N_PER_TH] = quantize_update<OPTIMIZER_BITS>(s1_vals, s1_in_decay, eps);
-            }
+                //  store the updated weights
+                StoreT(temp_storage[t_row_idx].storeh).Store(&(p[base_idx]), p_vals, valid_items);
+                __syncwarp();
 
-            // Row sum over the threads of this tile row (all threads take part; invalid ones contribute 0).
-            row_part = RowReduce(row_storage[threadIdx.x / LOGICAL_WARP]).Sum(row_part);
-            if (threadIdx.x % LOGICAL_WARP == 0 && row < n_rows && row_part != 0.0f)
-                atomicAdd(&acc_row[b * n_rows + row], row_part);
-            __syncwarp();
+                // quantize and store the updated state1 values
+                c1s[0] = quantize_update<OPTIMIZER_BITS>(s1_vals, s1_in_decay, eps);
+                StoreCharPacked(temp_storage[t_row_idx].storecpacked)
+                    .Store(&(state1[base_idx_packed]), c1s, valid_items_packed);
+
+                // we can use warp reduce to get the final row sum for each row.
+                s2_accum_row_val = RowReduce(row_reduce[t_row_idx]).Sum(s2_accum_row_val);
+
+                // write the final row sum using atomic add back to the global memory.
+                if ((t_col_idx == 0) && (valid_items_row > 0) && (s2_accum_row_val != 0.0f))
+                    atomicAdd(&state2_accum_row[s2_row_idx], s2_accum_row_val);
+
+                // update the pointer to refer to the starting of next tile's row sums and update the valid items.
+                s2_row_idx += N_ROWS_PER_TILE;
+                valid_items_row -= N_ROWS_PER_TILE;
+                base_idx += stride_tile_per_tileblock;
+            }
         }
 
-        // Column sums: combine the TILE_ROWS threads that share a column, then one atomic per column.
-        __syncthreads(); // smem_col zeroed by all threads before anyone adds
-        if (col_valid) {
+        // flush the shared memory to perform column reductions. We do it in two steps: first we add column
+        // sums across threads that belong to the same column using shared memory. Then, we add that sum into
+        // global memory using atomic add.
+        if (threadIdx.x < N_COLS_PER_TILE) {
 #pragma unroll
             for (int j = 0; j < N_PER_TH; j++)
-                if (col_acc[j] != 0.0f)
-                    atomicAdd(&smem_col[local_col + j], col_acc[j]);
+                smem_accum_col[t_col_elems_processed + j] = 0.0f;
+        }
+
+        __syncthreads(); // smem_col zeroed by all threads before anyone adds
+        if (valid_items_col > 0) {
+#pragma unroll
+            for (int j = 0; j < N_PER_TH; j++)
+                if (((valid_items_col - j) > 0) && (s2_accum_col_vals[j] != 0.0f))
+                    atomicAdd(&smem_accum_col[t_col_elems_processed + j], s2_accum_col_vals[j]);
         }
         __syncthreads();
-        for (int i = threadIdx.x; i < TILE_COLS; i += NUM_THREADS) {
-            const int col = blockIdx.x * TILE_COLS + i;
-            if (col < n_cols && smem_col[i] != 0.0f)
-                atomicAdd(&acc_col[b * n_cols + col], smem_col[i]);
+
+        if ((valid_items_col > 0) && (threadIdx.x < N_COLS_PER_TILE)) {
+#pragma unroll
+            for (int j = 0; j < N_PER_TH; j++)
+                if (((valid_items_col - j) > 0) && (smem_accum_col[t_col_elems_processed + j] != 0.0f))
+                    atomicAdd(&state2_accum_col[s2_col_base_idx + j], smem_accum_col[t_col_elems_processed + j]);
         }
-        __syncthreads(); // smem_col is reset by the next group
+        __syncthreads();
     }
 }
 
-// r_t = beta2 * r_{t-1} + (1 - beta2) * acc_row / n_cols, c_t likewise with n_rows, mean_t = mean over rows of r_t (per
-// batch slice). Blocks [0, batch) handle the rows and the mean of one batch slice each; the remaining blocks handle
-// the columns. Re-zeroes the accumulators.
 template <int NUM_THREADS>
 __global__ void kReadamFinalizeStats(
-    float* __restrict__ const state2_row, float* __restrict__ const state2_col, float* __restrict__ const state2_mean,
-    float* __restrict__ const acc_row, float* __restrict__ const acc_col, const float beta2, const int batch,
-    const int n_rows, const int n_cols
+    float* __restrict__ const state2_stat1, float* __restrict__ const state2_stat2,
+    float* __restrict__ const state2_mean, float* __restrict__ const state2_accum_stat1,
+    float* __restrict__ const state2_accum_stat2, const float beta2, const int n_batch, const int n_stat1,
+    const int n_stat2
 ) {
-    if (blockIdx.x < batch) {
+    if (blockIdx.x < n_batch) {
         typedef bnb_cub::BlockReduce<float, NUM_THREADS> BlockReduce;
-        __shared__ typename BlockReduce::TempStorage reduce_storage;
+        __shared__ typename BlockReduce::TempStorage reduce;
 
-        const int b = blockIdx.x;
-        const float inv_cols = 1.0f / (float)n_cols;
+        const int batch_ind = blockIdx.x;
+        const float correction = __fdividef(1.0f - beta2, (float)n_stat2);
         float sum = 0.0f;
-        for (int r = threadIdx.x; r < n_rows; r += NUM_THREADS) {
-            const int idx = b * n_rows + r;
-            const float v = beta2 * state2_row[idx] + (1.0f - beta2) * (acc_row[idx] * inv_cols);
-            state2_row[idx] = v;
-            acc_row[idx] = 0.0f;
+        for (int i = threadIdx.x; i < n_stat1; i += NUM_THREADS) {
+            const int idx = batch_ind * n_stat1 + i;
+            const float v = (beta2 * state2_stat1[idx]) + (state2_accum_stat1[idx] * correction);
+            state2_stat1[idx] = v;
+            state2_accum_stat1[idx] = 0.0f;
             sum += v;
         }
-        sum = BlockReduce(reduce_storage).Sum(sum);
+        sum = BlockReduce(reduce).Sum(sum);
         if (threadIdx.x == 0)
-            state2_mean[b] = sum / (float)n_rows;
+            state2_mean[batch_ind] = sum / (float)n_stat1;
     } else {
-        const float inv_rows = 1.0f / (float)n_rows;
-        const int total = batch * n_cols;
-        for (int idx = (blockIdx.x - batch) * NUM_THREADS + threadIdx.x; idx < total;
-             idx += (gridDim.x - batch) * NUM_THREADS) {
-            state2_col[idx] = beta2 * state2_col[idx] + (1.0f - beta2) * (acc_col[idx] * inv_rows);
-            acc_col[idx] = 0.0f;
+        const float correction = __fdividef(1.0f - beta2, (float)n_stat1);
+        const int total = n_batch * n_stat2;
+        for (int idx = (blockIdx.x - n_batch) * NUM_THREADS + threadIdx.x; idx < total;
+             idx += (gridDim.x - n_batch) * NUM_THREADS) {
+            state2_stat2[idx] = (beta2 * state2_stat2[idx]) + (state2_accum_stat2[idx] * correction);
+            state2_accum_stat2[idx] = 0.0f;
         }
     }
 }
@@ -2469,62 +2549,34 @@ MAKE_OptimizerStaticReadam1D(float, 2, 256) MAKE_OptimizerStaticReadam1D(float, 
         float* __restrict__ const state2_col, float* __restrict__ const state2_mean, const float beta1,                \
         const float beta2, const float eps, const int step, const float lr, float weight_decay, float decay_ratio,     \
         const float gnorm_scale, const bool skip_zeros, const int n, const int n_rows, const int n_cols,               \
-        const int stride_full                                                                                          \
+        const int stride_batch                                                                                         \
     );
 
     MAKE_OptimizerStaticReadam(float, 2, 256) MAKE_OptimizerStaticReadam(float, 4, 256) MAKE_OptimizerStaticReadam(float, 8, 256) MAKE_OptimizerStaticReadam(half, 2, 256) MAKE_OptimizerStaticReadam(
         half, 4, 256
     ) MAKE_OptimizerStaticReadam(half, 8, 256) MAKE_OptimizerStaticReadam(bnb_bfloat16, 2, 256) MAKE_OptimizerStaticReadam(bnb_bfloat16, 4, 256) MAKE_OptimizerStaticReadam(bnb_bfloat16, 8, 256)
 
-#define MAKE_OptimizerStaticReadamFused(gtype, optim_bits, tile_rows)                                                  \
-    template __global__ void kOptimizerStaticReadamFused<gtype, optim_bits, tile_rows>(                                \
-        gtype* __restrict__ const p, gtype* __restrict__ const g, unsigned char* __restrict__ const state1,            \
-        float* __restrict__ const state2_row, float* __restrict__ const state2_col,                                    \
-        float* __restrict__ const state2_mean, float* __restrict__ const acc_row, float* __restrict__ const acc_col,   \
-        const float beta1, const float beta2, const float eps, const int step, const float lr,                         \
-        const float weight_decay, const float decay_ratio, const int batch, const int n_rows, const int n_cols,        \
-        const int k_tiles                                                                                              \
+#define MAKE_OptimizerStaticReadamFused(gtype, optim_bits, num_threads, n_tile_rows)                                   \
+    template __global__ void kOptimizerStaticReadamFused<gtype, optim_bits, num_threads, n_tile_rows>(                 \
+        gtype * p, gtype* __restrict__ const g, unsigned char* state1, float* __restrict__ const state2_row,           \
+        float* __restrict__ const state2_col, float* __restrict__ const state2_mean, float* state2_accum_row,          \
+        float* state2_accum_col, const float beta1, const float beta2, const float eps, const int step,                \
+        const float lr, float weight_decay, float decay_ratio, const float gnorm_scale, const bool skip_zeros,         \
+        const int n, const int n_batch, const int n_rows_per_batch, const int n_cols_per_batch,                        \
+        const int n_tileblocks_per_batch, const int n_rows_per_tileblock, const int stride_batch,                      \
+        const int stride_tile_per_tileblock, const int k_tiles                                                         \
     );
 
-        MAKE_OptimizerStaticReadamFused(float, 2, 4);
-MAKE_OptimizerStaticReadamFused(float, 2, 8);
-MAKE_OptimizerStaticReadamFused(float, 2, 16);
-MAKE_OptimizerStaticReadamFused(float, 2, 32);
-MAKE_OptimizerStaticReadamFused(float, 4, 4);
-MAKE_OptimizerStaticReadamFused(float, 4, 8);
-MAKE_OptimizerStaticReadamFused(float, 4, 16);
-MAKE_OptimizerStaticReadamFused(float, 4, 32);
-MAKE_OptimizerStaticReadamFused(float, 8, 4);
-MAKE_OptimizerStaticReadamFused(float, 8, 8);
-MAKE_OptimizerStaticReadamFused(float, 8, 16);
-MAKE_OptimizerStaticReadamFused(float, 8, 32);
-MAKE_OptimizerStaticReadamFused(half, 2, 4);
-MAKE_OptimizerStaticReadamFused(half, 2, 8);
-MAKE_OptimizerStaticReadamFused(half, 2, 16);
-MAKE_OptimizerStaticReadamFused(half, 2, 32);
-MAKE_OptimizerStaticReadamFused(half, 4, 4);
-MAKE_OptimizerStaticReadamFused(half, 4, 8);
-MAKE_OptimizerStaticReadamFused(half, 4, 16);
-MAKE_OptimizerStaticReadamFused(half, 4, 32);
-MAKE_OptimizerStaticReadamFused(half, 8, 4);
-MAKE_OptimizerStaticReadamFused(half, 8, 8);
-MAKE_OptimizerStaticReadamFused(half, 8, 16);
-MAKE_OptimizerStaticReadamFused(half, 8, 32);
-MAKE_OptimizerStaticReadamFused(bnb_bfloat16, 2, 4);
-MAKE_OptimizerStaticReadamFused(bnb_bfloat16, 2, 8);
-MAKE_OptimizerStaticReadamFused(bnb_bfloat16, 2, 16);
-MAKE_OptimizerStaticReadamFused(bnb_bfloat16, 2, 32);
-MAKE_OptimizerStaticReadamFused(bnb_bfloat16, 4, 4);
-MAKE_OptimizerStaticReadamFused(bnb_bfloat16, 4, 8);
-MAKE_OptimizerStaticReadamFused(bnb_bfloat16, 4, 16);
-MAKE_OptimizerStaticReadamFused(bnb_bfloat16, 4, 32);
-MAKE_OptimizerStaticReadamFused(bnb_bfloat16, 8, 4);
-MAKE_OptimizerStaticReadamFused(bnb_bfloat16, 8, 8);
-MAKE_OptimizerStaticReadamFused(bnb_bfloat16, 8, 16);
-MAKE_OptimizerStaticReadamFused(bnb_bfloat16, 8, 32);
+        MAKE_OptimizerStaticReadamFused(float, 2, 256, 8) MAKE_OptimizerStaticReadamFused(float, 2, 256, 16) MAKE_OptimizerStaticReadamFused(float, 2, 256, 32) MAKE_OptimizerStaticReadamFused(float, 4, 256, 8) MAKE_OptimizerStaticReadamFused(
+            float, 4, 256, 16
+        ) MAKE_OptimizerStaticReadamFused(float, 4, 256, 32) MAKE_OptimizerStaticReadamFused(float, 8, 256, 8) MAKE_OptimizerStaticReadamFused(float, 8, 256, 16) MAKE_OptimizerStaticReadamFused(float, 8, 256, 32) MAKE_OptimizerStaticReadamFused(half, 2, 256, 8) MAKE_OptimizerStaticReadamFused(half, 2, 256, 16) MAKE_OptimizerStaticReadamFused(half, 2, 256, 32) MAKE_OptimizerStaticReadamFused(half, 4, 256, 8) MAKE_OptimizerStaticReadamFused(half, 4, 256, 16) MAKE_OptimizerStaticReadamFused(half, 4, 256, 32) MAKE_OptimizerStaticReadamFused(half, 8, 256, 8) MAKE_OptimizerStaticReadamFused(half, 8, 256, 16) MAKE_OptimizerStaticReadamFused(half, 8, 256, 32) MAKE_OptimizerStaticReadamFused(bnb_bfloat16, 2, 256, 8) MAKE_OptimizerStaticReadamFused(bnb_bfloat16, 2, 256, 16) MAKE_OptimizerStaticReadamFused(bnb_bfloat16, 2, 256, 32) MAKE_OptimizerStaticReadamFused(bnb_bfloat16, 4, 256, 8) MAKE_OptimizerStaticReadamFused(bnb_bfloat16, 4, 256, 16) MAKE_OptimizerStaticReadamFused(bnb_bfloat16, 4, 256, 32) MAKE_OptimizerStaticReadamFused(bnb_bfloat16, 8, 256, 8) MAKE_OptimizerStaticReadamFused(bnb_bfloat16, 8, 256, 16) MAKE_OptimizerStaticReadamFused(bnb_bfloat16, 8, 256, 32)
 
-template __global__ void kReadamFinalizeStats<256>(
-    float* __restrict__ const state2_row, float* __restrict__ const state2_col, float* __restrict__ const state2_mean,
-    float* __restrict__ const acc_row, float* __restrict__ const acc_col, const float beta2, const int batch,
-    const int n_rows, const int n_cols
-);
+#define MAKE_OptimizerStaticReadamFinalizeStats(num_threads)                                                           \
+    template __global__ void kReadamFinalizeStats<num_threads>(                                                        \
+        float* __restrict__ const state2_stat1, float* __restrict__ const state2_stat2,                                \
+        float* __restrict__ const state2_mean, float* __restrict__ const state2_accum_stat1,                           \
+        float* __restrict__ const state2_accum_stat2, const float beta2, const int n_batch, const int n_stat1,         \
+        const int n_stat2                                                                                              \
+    );
+
+            MAKE_OptimizerStaticReadamFinalizeStats(256)

@@ -124,18 +124,6 @@ MAKE_BLOCKWISE8(ademamix, ADEMAMIX, half, fp16)
 MAKE_BLOCKWISE8(ademamix, ADEMAMIX, bnb_bfloat16, bf16)
 MAKE_BLOCKWISE8(ademamix, ADEMAMIX, float, fp32)
 
-// #define MAKE_READAM_1D(gtype, gbits)                                                                                \
-//     void readam_1D_grad_##gbits(                                                                                    \
-//         gtype* p, gtype* g, unsigned char* state1, unsigned char* state2, int optim_bits, float beta1,              \
-//         float beta2, float eps, int step, float lr, float* quantiles2, float* absmax2, float weight_decay,          \
-//         float decay_ratio, const float gnorm_scale, bool skip_zeros, int n                                          \
-//     ) {                                                                                                             \
-//         optimizerStaticReadam1D<gtype, optim_bits>(                                                                 \
-//             p, g, state1, state2, beta1, beta2, eps, step, lr, quantiles2, absmax2,                                 \
-//             weight_decay, decay_ratio, gnorm_scale, skip_zeros, n                                                   \
-//         );                                                                                                          \
-//     }
-
 #define MAKE_READAM_1D(gtype, gbits)                                                                                   \
     void readam_1D_grad_##gbits(                                                                                       \
         gtype* p, gtype* g, unsigned char* state1, unsigned char* state2, int optim_bits, float beta1, float beta2,    \
@@ -170,41 +158,29 @@ MAKE_READAM_1D(half, fp16)
 MAKE_READAM_1D(bnb_bfloat16, bf16)
 MAKE_READAM_1D(float, fp32)
 
-// #define MAKE_READAM(gtype, gbits)                                                                                  \
-//     void readam_grad_##gbits(                                                                                      \
-//         gtype* p, gtype* g, unsigned char* state1, float* state2_row, float* state2_col, float* state2_mean,       \
-//         int optim_bits, float beta1, float beta2, float eps, int step, float lr, float weight_decay,               \
-//         float decay_ratio, const float gnorm_scale, bool skip_zeros, int n, int n_rows, int n_cols                 \
-//     ) {                                                                                                            \
-//         optimizerStaticReadam<gtype, optim_bits>(                                                                  \
-//             p, g, state1, state2_row, state2_col, state2_mean, beta1, beta2, eps, step, lr,                        \
-//             weight_decay, decay_ratio, gnorm_scale, skip_zeros, n, n_rows, n_cols                                  \
-//         );                                                                                                         \
-//     }
-
 #define MAKE_READAM(gtype, gbits)                                                                                      \
     void readam_grad_##gbits(                                                                                          \
         gtype* p, gtype* g, unsigned char* state1, float* state2_row, float* state2_col, float* state2_mean,           \
         int optim_bits, float beta1, float beta2, float eps, int step, float lr, float weight_decay,                   \
-        float decay_ratio, const float gnorm_scale, bool skip_zeros, int n, int n_rows, int n_cols                     \
+        float decay_ratio, const float gnorm_scale, bool skip_zeros, int n, int n_rows_per_batch, int n_cols_per_batch \
     ) {                                                                                                                \
         switch (optim_bits) {                                                                                          \
         case 2:                                                                                                        \
             optimizerStaticReadam<gtype, 2>(                                                                           \
                 p, g, state1, state2_row, state2_col, state2_mean, beta1, beta2, eps, step, lr, weight_decay,          \
-                decay_ratio, gnorm_scale, skip_zeros, n, n_rows, n_cols                                                \
+                decay_ratio, gnorm_scale, skip_zeros, n, n_rows_per_batch, n_cols_per_batch                            \
             );                                                                                                         \
             break;                                                                                                     \
         case 4:                                                                                                        \
             optimizerStaticReadam<gtype, 4>(                                                                           \
                 p, g, state1, state2_row, state2_col, state2_mean, beta1, beta2, eps, step, lr, weight_decay,          \
-                decay_ratio, gnorm_scale, skip_zeros, n, n_rows, n_cols                                                \
+                decay_ratio, gnorm_scale, skip_zeros, n, n_rows_per_batch, n_cols_per_batch                            \
             );                                                                                                         \
             break;                                                                                                     \
         case 8:                                                                                                        \
             optimizerStaticReadam<gtype, 8>(                                                                           \
                 p, g, state1, state2_row, state2_col, state2_mean, beta1, beta2, eps, step, lr, weight_decay,          \
-                decay_ratio, gnorm_scale, skip_zeros, n, n_rows, n_cols                                                \
+                decay_ratio, gnorm_scale, skip_zeros, n, n_rows_per_batch, n_cols_per_batch                            \
             );                                                                                                         \
             break;                                                                                                     \
         default:                                                                                                       \
@@ -219,30 +195,34 @@ MAKE_READAM(float, fp32)
 #define MAKE_READAM_FUSED(gtype, gbits)                                                                                \
     void readam_fused_grad_##gbits(                                                                                    \
         gtype* p, gtype* g, unsigned char* state1, float* state2_row, float* state2_col, float* state2_mean,           \
-        float* acc_row, float* acc_col, int optim_bits, float beta1, float beta2, float eps, int step, float lr,       \
-        float weight_decay, float decay_ratio, int batch, int n_rows, int n_cols, int tile_rows, int k_tiles           \
+        float* state2_accum_row, float* state2_accum_col, int optim_bits, float beta1, float beta2, float eps,         \
+        int step, float lr, float weight_decay, float decay_ratio, const float gnorm_scale, bool skip_zeros, int n,    \
+        int n_batch, int n_rows_per_batch, int n_cols_per_batch                                                        \
     ) {                                                                                                                \
         switch (optim_bits) {                                                                                          \
         case 2:                                                                                                        \
             optimizerStaticReadamFused<gtype, 2>(                                                                      \
-                p, g, state1, state2_row, state2_col, state2_mean, acc_row, acc_col, beta1, beta2, eps, step, lr,      \
-                weight_decay, decay_ratio, batch, n_rows, n_cols, tile_rows, k_tiles                                   \
+                p, g, state1, state2_row, state2_col, state2_mean, state2_accum_row, state2_accum_col, beta1, beta2,   \
+                eps, step, lr, weight_decay, decay_ratio, gnorm_scale, skip_zeros, n, n_batch, n_rows_per_batch,       \
+                n_cols_per_batch                                                                                       \
             );                                                                                                         \
             break;                                                                                                     \
         case 4:                                                                                                        \
             optimizerStaticReadamFused<gtype, 4>(                                                                      \
-                p, g, state1, state2_row, state2_col, state2_mean, acc_row, acc_col, beta1, beta2, eps, step, lr,      \
-                weight_decay, decay_ratio, batch, n_rows, n_cols, tile_rows, k_tiles                                   \
+                p, g, state1, state2_row, state2_col, state2_mean, state2_accum_row, state2_accum_col, beta1, beta2,   \
+                eps, step, lr, weight_decay, decay_ratio, gnorm_scale, skip_zeros, n, n_batch, n_rows_per_batch,       \
+                n_cols_per_batch                                                                                       \
             );                                                                                                         \
             break;                                                                                                     \
         case 8:                                                                                                        \
             optimizerStaticReadamFused<gtype, 8>(                                                                      \
-                p, g, state1, state2_row, state2_col, state2_mean, acc_row, acc_col, beta1, beta2, eps, step, lr,      \
-                weight_decay, decay_ratio, batch, n_rows, n_cols, tile_rows, k_tiles                                   \
+                p, g, state1, state2_row, state2_col, state2_mean, state2_accum_row, state2_accum_col, beta1, beta2,   \
+                eps, step, lr, weight_decay, decay_ratio, gnorm_scale, skip_zeros, n, n_batch, n_rows_per_batch,       \
+                n_cols_per_batch                                                                                       \
             );                                                                                                         \
             break;                                                                                                     \
         default:                                                                                                       \
-            throw std::runtime_error("optim_bits must be 2, 4, or 8, got " + std::to_string(optim_bits));              \
+            throw std::runtime_error("optimizer_bits must be 2, 4, or 8, got " + std::to_string(optim_bits));          \
         }                                                                                                              \
     }
 
@@ -649,11 +629,11 @@ MAKE_CREADAM_1D(bnb_bfloat16, bf16)
     void creadam_grad_##gbits(                                                                                         \
         gtype* p, gtype* g, unsigned char* state1, float* state2_row, float* state2_col, float* state2_mean,           \
         int optim_bits, float beta1, float beta2, float eps, int step, float lr, float weight_decay,                   \
-        float decay_ratio, const float gnorm_scale, bool skip_zeros, int n, int n_rows, int n_cols                     \
+        float decay_ratio, const float gnorm_scale, bool skip_zeros, int n, int n_rows_per_batch, int n_cols_per_batch \
     ) {                                                                                                                \
         readam_grad_##gbits(                                                                                           \
             p, g, state1, state2_row, state2_col, state2_mean, optim_bits, beta1, beta2, eps, step, lr, weight_decay,  \
-            decay_ratio, gnorm_scale, skip_zeros, n, n_rows, n_cols                                                    \
+            decay_ratio, gnorm_scale, skip_zeros, n, n_rows_per_batch, n_cols_per_batch                                \
         );                                                                                                             \
     }
 
@@ -664,12 +644,14 @@ MAKE_CREADAM(bnb_bfloat16, bf16)
 #define MAKE_CREADAM_FUSED(gtype, gbits)                                                                               \
     void creadam_fused_grad_##gbits(                                                                                   \
         gtype* p, gtype* g, unsigned char* state1, float* state2_row, float* state2_col, float* state2_mean,           \
-        float* acc_row, float* acc_col, int optim_bits, float beta1, float beta2, float eps, int step, float lr,       \
-        float weight_decay, float decay_ratio, int batch, int n_rows, int n_cols, int tile_rows, int k_tiles           \
+        float* state2_accum_row, float* state2_accum_col, int optim_bits, float beta1, float beta2, float eps,         \
+        int step, float lr, float weight_decay, float decay_ratio, const float gnorm_scale, bool skip_zeros, int n,    \
+        int n_batch, int n_rows_per_batch, int n_cols_per_batch                                                        \
     ) {                                                                                                                \
         readam_fused_grad_##gbits(                                                                                     \
-            p, g, state1, state2_row, state2_col, state2_mean, acc_row, acc_col, optim_bits, beta1, beta2, eps, step,  \
-            lr, weight_decay, decay_ratio, batch, n_rows, n_cols, tile_rows, k_tiles                                   \
+            p, g, state1, state2_row, state2_col, state2_mean, state2_accum_row, state2_accum_col, optim_bits, beta1,  \
+            beta2, eps, step, lr, weight_decay, decay_ratio, gnorm_scale, skip_zeros, n, n_batch, n_rows_per_batch,    \
+            n_cols_per_batch                                                                                           \
         );                                                                                                             \
     }
 
@@ -989,6 +971,37 @@ void cdequantize_blockwise_cpu_nf4_fp16(
     unsigned char* A, const float* absmax, fp16_t* out, long long blocksize, long long m, long long n
 ) {
     dequantizeBlockwise4bitCpu<fp16_t, NF4>(A, absmax, out, blocksize, m, n);
+}
+
+void cquantize_readam_update_cpu_fp32(
+    float* A, bool* decay_mask, unsigned char* out, int optim_bits, float eps, long long n
+) {
+    quantizeReadamUpdateCpu<float>(A, decay_mask, out, optim_bits, eps, n);
+}
+
+void cquantize_readam_update_cpu_bf16(
+    bf16_t* A, bool* decay_mask, unsigned char* out, int optim_bits, float eps, long long n
+) {
+    quantizeReadamUpdateCpu<bf16_t>(A, decay_mask, out, optim_bits, eps, n);
+}
+
+void cquantize_readam_update_cpu_fp16(
+    fp16_t* A, bool* decay_mask, unsigned char* out, int optim_bits, float eps, long long n
+
+) {
+    quantizeReadamUpdateCpu<fp16_t>(A, decay_mask, out, optim_bits, eps, n);
+}
+
+void cdequantize_readam_update_cpu_fp32(unsigned char* A, float* out, long long optim_bits, float eps, long long n) {
+    dequantizeReadamUpdateCpu<float>(A, out, optim_bits, eps, n);
+}
+
+void cdequantize_readam_update_cpu_bf16(unsigned char* A, bf16_t* out, long long optim_bits, float eps, long long n) {
+    dequantizeReadamUpdateCpu<bf16_t>(A, out, optim_bits, eps, n);
+}
+
+void cdequantize_readam_update_cpu_fp16(unsigned char* A, fp16_t* out, long long optim_bits, float eps, long long n) {
+    dequantizeReadamUpdateCpu<fp16_t>(A, out, optim_bits, eps, n);
 }
 
 #if defined(__AVX512F__) && defined(__AVX512BF16__)
