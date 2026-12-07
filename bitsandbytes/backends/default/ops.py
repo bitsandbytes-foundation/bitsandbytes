@@ -222,6 +222,23 @@ def _(A: torch.Tensor, absmax: torch.Tensor, code: torch.Tensor, blocksize: int,
     return _dequantize_blockwise_compute(A.reshape(-1), absmax, code, blocksize, dtype).reshape(A.shape)
 
 
+@register_kernel("bitsandbytes::dequantize_blockwise.out", "default")
+def _(
+    A: torch.Tensor,
+    absmax: torch.Tensor,
+    code: torch.Tensor,
+    blocksize: int,
+    dtype: torch.dtype,
+    out: torch.Tensor,
+) -> None:
+    if out.dtype != dtype:
+        raise ValueError(f"Expected out.dtype == {dtype}, got {out.dtype}")
+    if out.shape != A.shape:
+        raise ValueError(f"Expected out.shape == {A.shape}, got {out.shape}")
+    # Dispatch to the functional op so a device-specific kernel (e.g. the native CPU one) is used when available.
+    out.copy_(torch.ops.bitsandbytes.dequantize_blockwise.default(A, absmax, code, blocksize, dtype))
+
+
 @cache
 def _get_4bit_quantize_bounds(quant_type: str, device: torch.device):
     code = _get_4bit_code(quant_type, device)
@@ -300,6 +317,23 @@ def _(
     return _dequantize_4bit_compute(A.reshape(-1), absmax, code, blocksize, shape, dtype)
 
 
+@register_kernel("bitsandbytes::dequantize_4bit.out", "default")
+def _(
+    A: torch.Tensor,
+    absmax: torch.Tensor,
+    blocksize: int,
+    quant_type: str,
+    shape: Sequence[int],
+    dtype: torch.dtype,
+    out: torch.Tensor,
+) -> None:
+    if out.shape != tuple(shape):
+        raise ValueError(f"Expected out.shape == {shape}, got {out.shape}")
+    if out.dtype != dtype:
+        raise ValueError(f"Expected out.dtype == {dtype}, got {out.dtype}")
+    out.copy_(torch.ops.bitsandbytes.dequantize_4bit.default(A, absmax, blocksize, quant_type, shape, dtype))
+
+
 @register_kernel("bitsandbytes::gemv_4bit", "default")
 def _(
     A: torch.Tensor,
@@ -318,6 +352,24 @@ def _(
         B_dq,
         bias=None,
     )
+
+
+@register_kernel("bitsandbytes::gemv_4bit.out", "default")
+def _(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    shapeB: Sequence[int],
+    absmax: torch.Tensor,
+    code: torch.Tensor,
+    blocksize: int,
+    out: torch.Tensor,
+) -> None:
+    expected_shape = (*A.shape[:-1], shapeB[0])
+    if out.shape != expected_shape:
+        raise ValueError(f"Expected out.shape == {expected_shape}, got {out.shape}")
+    if out.dtype != A.dtype:
+        raise ValueError(f"Expected out.dtype == {A.dtype}, got {out.dtype}")
+    out.copy_(torch.ops.bitsandbytes.gemv_4bit.default(A, B, shapeB, absmax, code, blocksize))
 
 
 def _gemm_4bit_default_impl(
