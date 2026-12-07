@@ -175,6 +175,21 @@ class Test8BitBlockwiseQuantizeFunctional:
             assert relerr < 0.012
         assert A2.dtype == dtype
 
+    @pytest.mark.parametrize("device", get_available_devices())
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16], ids=describe_dtype)
+    @pytest.mark.parametrize("nested", TRUE_FALSE, ids=id_formatter("nested"))
+    def test_dynamic_blockwise_quantization_empty(self, device, dtype, nested):
+        A1 = torch.empty(0, 64, device=device, dtype=dtype)
+        C, S = F.quantize_blockwise(A1, nested=nested)
+        assert C.shape == A1.shape
+        assert S.absmax.numel() == 0
+        if nested:
+            assert torch.isfinite(S.offset).all()
+
+        A2 = F.dequantize_blockwise(C, S)
+        assert A2.shape == A1.shape
+        assert A2.dtype == dtype
+
     @pytest.mark.parametrize("device", get_available_devices(no_cpu=True))
     @pytest.mark.skipif(not get_available_devices(no_cpu=True), reason="No accelerator device")
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16], ids=describe_dtype)
@@ -580,6 +595,24 @@ class TestLLMInt8Functional:
 
 
 class TestQuantize4BitFunctional:
+    @pytest.mark.parametrize("device", get_available_devices())
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16], ids=describe_dtype)
+    @pytest.mark.parametrize("quant_type", ["fp4", "nf4"])
+    @pytest.mark.parametrize("compress_statistics", TRUE_FALSE, ids=id_formatter("compress_statistics"))
+    def test_4bit_quant_empty(self, device, dtype, quant_type, compress_statistics):
+        if device == "hpu" and not is_supported_on_hpu(quant_type, dtype):
+            pytest.skip("This configuration is not supported on HPU.")
+
+        A1 = torch.empty(0, 64, device=device, dtype=dtype)
+        qa, SA = F.quantize_4bit(A1, blocksize=64, quant_type=quant_type, compress_statistics=compress_statistics)
+        assert qa.numel() == 0
+        if compress_statistics:
+            assert torch.isfinite(SA.offset).all()
+
+        A2 = F.dequantize_4bit(qa, SA)
+        assert A2.shape == A1.shape
+        assert A2.dtype == dtype
+
     @pytest.mark.parametrize("device", get_available_devices())
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16], ids=describe_dtype)
     @pytest.mark.parametrize("quant_type", ["fp4", "nf4"])
