@@ -664,7 +664,8 @@ def quantize_blockwise(
     )
 
     if nested:
-        offset = _absmax.mean()
+        # Guard empty inputs: the mean of an empty absmax is NaN.
+        offset = _absmax.mean() if _absmax.numel() > 0 else _absmax.new_zeros(())
         _absmax -= offset
         qabsmax, state2 = quantize_blockwise(_absmax, blocksize=blocksize, nested=False)
         quant_state = QuantState(
@@ -938,7 +939,8 @@ def quantize_4bit(
     code = get_4bit_type(quant_type, device=A.device)
 
     if compress_statistics:
-        offset = _absmax.mean()
+        # Guard empty inputs: the mean of an empty absmax is NaN.
+        offset = _absmax.mean() if _absmax.numel() > 0 else _absmax.new_zeros(())
         qabsmax, state2 = quantize_blockwise(_absmax - offset, blocksize=256)
         del _absmax
         state = QuantState(

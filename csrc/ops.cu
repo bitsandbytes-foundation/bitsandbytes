@@ -43,6 +43,9 @@ template <typename T, int STOCHASTIC, int DATA_TYPE>
 void quantizeBlockwise(
     float* code, T* A, float* absmax, unsigned char* out, float* rand, int rand_offset, int blocksize, const int n
 ) {
+    if (n <= 0)
+        return;
+
     int num_blocks = n / blocksize;
     num_blocks = n % blocksize == 0 ? num_blocks : num_blocks + 1;
 
@@ -84,6 +87,9 @@ template <typename T, int DATA_TYPE>
 void dequantizeBlockwise(
     float* code, unsigned char* A, float* absmax, T* out, int blocksize, const int n, bnb_stream_t stream
 ) {
+    if (n <= 0)
+        return;
+
     constexpr int tile_size = (DATA_TYPE > 0) ? 1024 : 512;
 
     // Upcast to int64 to avoid overflow for large n
