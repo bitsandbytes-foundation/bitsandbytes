@@ -14,10 +14,13 @@ def _set_seed():
     random.seed(0)
 
 
+@pytest.hookimpl(wrapper=True)
 def pytest_runtest_call(item):
+    # A wrapper, so that pytest's own pytest_runtest_call runs the test once,
+    # after the seed is set.
+    _set_seed()
     try:
-        _set_seed()
-        item.runtest()
+        return (yield)
     except AssertionError as ae:
         if str(ae) == "Torch not compiled with CUDA enabled":
             pytest.skip("Torch not compiled with CUDA enabled")
