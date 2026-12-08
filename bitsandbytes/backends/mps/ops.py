@@ -19,6 +19,7 @@ from ..._ops import register_kernel
 from ..default.ops import (
     _dequantize_4bit_compute,
     _get_4bit_quantize_bounds,
+    _packed_as_storage,
     _try_torch_compile,
 )
 from ..utils import _get_4bit_code
@@ -122,10 +123,7 @@ def _quantize_4bit_fallback(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     bounds, order = _get_4bit_quantize_bounds(quant_type, A.device)
     packed, absmax = _quantize_4bit_compute(A.reshape(-1).float(), blocksize, bounds, order, quant_type == "nf4")
-    packed = packed.unsqueeze(1)
-    if quant_storage != torch.uint8:
-        packed = packed.squeeze().view(quant_storage).unsqueeze(1)
-    return packed, absmax
+    return _packed_as_storage(packed, quant_storage), absmax
 
 
 @register_kernel("bitsandbytes::quantize_4bit", "mps")
@@ -138,8 +136,7 @@ def _(
     # The Hub kernel takes the element count as a 32-bit int.
     if blocksize in (64, 128, 256, 512) and A.numel() < 2**31 and (k := _get_kernel()) is not None:
         packed, absmax = k.quantize_4bit(A.contiguous(), blocksize, _QUANT_MAP[quant_type])
-        packed = packed.view(quant_storage).unsqueeze(1)
-        return packed, absmax
+        return _packed_as_storage(packed, quant_storage), absmax
     return _quantize_4bit_fallback(A, blocksize, quant_type, quant_storage)
 
 
