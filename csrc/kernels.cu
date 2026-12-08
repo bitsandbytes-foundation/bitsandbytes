@@ -473,7 +473,7 @@ __global__ void
 
     T vals[NUM_PER_TH * ((DATA_TYPE > 0) ? 2 : 1)];
     unsigned char qvals[NUM_PER_TH];
-    float local_abs_max = -FLT_MAX;
+    float local_abs_max = 0.0f;
 
     typedef bnb_cub::BlockLoad<unsigned char, THREADS, NUM_PER_TH, bnb_cub::BLOCK_LOAD_WARP_TRANSPOSE> LoadChar;
     typedef bnb_cub::BlockStore<T, THREADS, NUM_PER_TH*((DATA_TYPE > 0) ? 2 : 1), bnb_cub::BLOCK_STORE_WARP_TRANSPOSE>
@@ -495,7 +495,9 @@ __global__ void
         // Since blocksize will always be a power-of-2, we avoid more expensive
         // division by the blocksize and instead use a shift operation.
         // This is equivalent to (i+threadId.x*NUM_PER_TH)/blocksize.
-        local_abs_max = __ldg(&absmax[(i + threadIdx.x * NUM_PER_TH) >> (31 - __clz(blocksize))]);
+        if (threadIdx.x * NUM_PER_TH < valid_items_load) {
+            local_abs_max = __ldg(&absmax[(i + threadIdx.x * NUM_PER_TH) >> (31 - __clz(blocksize))]);
+        }
 
         __syncthreads();
         LoadChar(loadchar).Load(&(A[i]), qvals, valid_items_load, 128);
@@ -1487,14 +1489,13 @@ __global__ void kgemm_4bit_inference_naive(
     for (int inner_idx = warp_lane * num_values_4bit; inner_idx < K; inner_idx += BNB_WARP_SIZE * num_values_4bit) {
         const int inner_idx_halved = inner_idx / 2;
 
-        // Since blocksize will always be a power-of-2, we avoid more expensive
-        // division by the blocksize and instead use a shift operation.
-        // This is equivalent to (i+threadId.x*NUM_PER_TH)/blocksize.
-        const int absidx = ((2 * offset_B) + inner_idx) >> (31 - __clz(blocksize));
-
-        local_absmax = __ldg(&(absmax[absidx]));
-
         if (row_B < M) {
+            // Since blocksize will always be a power-of-2, we avoid more expensive
+            // division by the blocksize and instead use a shift operation.
+            // This is equivalent to (2 * offset_B + inner_idx) / blocksize.
+            const int absidx = ((2 * offset_B) + inner_idx) >> (31 - __clz(blocksize));
+            local_absmax = __ldg(&(absmax[absidx]));
+
             if ((inner_idx_halved + num_values_8bit) < (K / 2)) {
                 // this is the most important for performance considerations
                 reinterpret_cast<int4(&)[num_values_8bit]>(local_B_4bit)[0] =

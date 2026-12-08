@@ -133,6 +133,19 @@ class TestInt8BlockwiseQuantOps:
 
         opcheck(torch.ops.bitsandbytes.dequantize_blockwise.default, (A, absmax, code, blocksize, dtype))
 
+    @pytest.mark.parametrize("device", get_available_devices())
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=id_formatter("dtype"))
+    @pytest.mark.parametrize("blocksize", [64, 128, 256])
+    @pytest.mark.parametrize("n", [64, 65, 513])
+    def test_dequantize_blockwise_non_tile_multiple(self, device, dtype, blocksize, n):
+        x = torch.randn(n, dtype=dtype, device=device)
+        q, state = bitsandbytes.functional.quantize_blockwise(x, blocksize=blocksize)
+        dq = bitsandbytes.functional.dequantize_blockwise(q, state)
+
+        assert dq.shape == x.shape
+        assert dq.dtype == dtype
+        assert torch.isfinite(dq).all()
+
 
 class Test4bitBlockwiseQuantOps:
     @pytest.mark.parametrize("device", get_available_devices())
@@ -258,6 +271,28 @@ class Test4bitBlockwiseQuantOps:
         assert out.isreal().all()
 
         opcheck(torch.ops.bitsandbytes.gemv_4bit.default, (A, B_q, B.shape, absmax, code, blocksize))
+
+    @pytest.mark.parametrize("device", get_available_devices())
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=id_formatter("dtype"))
+    @pytest.mark.parametrize("quant_type", ["fp4", "nf4"])
+    @pytest.mark.parametrize("out_features", [1, 3, 5])
+    def test_gemv_4bit_non_multiple_of_4_rows(self, device, dtype, quant_type, out_features):
+        in_features = 64
+        blocksize = 64
+
+        A = torch.randn((1, in_features), dtype=dtype, device=device)
+        B = torch.randn((out_features, in_features), dtype=dtype, device=device)
+        B_q, state = bitsandbytes.functional.quantize_4bit(
+            B, blocksize=blocksize, quant_type=quant_type, compress_statistics=False
+        )
+        out = bitsandbytes.functional.gemv_4bit(A, B_q.t(), state=state)
+        ref = (A.float() @ bitsandbytes.functional.dequantize_4bit(B_q, state).float().t()).to(dtype)
+
+        assert out.shape == (1, out_features)
+        assert out.dtype == dtype
+        atol = 1e-1 if dtype == torch.bfloat16 else 2e-2
+        rtol = 5e-2 if dtype == torch.bfloat16 else 1e-2
+        torch.testing.assert_close(out, ref, atol=atol, rtol=rtol)
 
     @pytest.mark.parametrize("device", get_available_devices())
     @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=describe_dtype)
