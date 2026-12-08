@@ -25,8 +25,9 @@ __global__ void
 
 template <typename T, int OPTIMIZER, int BLOCK_SIZE, int NUM_VALS>
 __global__ void kPreconditionOptimizer32bit2State(
-    T* g, T* p, float* state1, float* state2, float* unorm, const float beta1, const float beta2, const float eps,
-    const float weight_decay, const int step, const float lr, const float gnorm_scale, const int n
+    T* g, T* p, float* state1, float* state2, float* unorm, const float beta1, const float beta2, const float beta3,
+    const float alpha, const float eps, const float weight_decay, const int step, const float lr,
+    const float gnorm_scale, const int n
 );
 
 template <typename T, int OPTIMIZER>

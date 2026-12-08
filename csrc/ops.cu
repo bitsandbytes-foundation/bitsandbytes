@@ -113,7 +113,7 @@ void optimizer32bit(
         if (max_unorm > 0.0f) {
             BNB_CHECK_RETURN(BNB_DEVICE_MEMSET(unorm, 0, 1 * sizeof(float)));
             kPreconditionOptimizer32bit2State<T, OPTIMIZER, 4096, 8><<<num_blocks, 512>>>(
-                g, p, state1, state2, unorm, beta1, beta2, eps, weight_decay, step, lr, gnorm_scale, n
+                g, p, state1, state2, unorm, beta1, beta2, beta3, alpha, eps, weight_decay, step, lr, gnorm_scale, n
             );
             BNB_CHECK_RETURN(BNB_PEEK_LAST_ERROR());
         }
@@ -126,33 +126,19 @@ void optimizer32bit(
     case MOMENTUM:
     case RMSPROP:
     case ADAGRAD:
-        if (max_unorm > 0.0f) {
-            BNB_CHECK_RETURN(BNB_DEVICE_MEMSET(unorm, 0, 1 * sizeof(float)));
-            kPreconditionOptimizer32bit1State<T, OPTIMIZER, 4096, 8>
-                <<<num_blocks, 512>>>(g, p, state1, unorm, beta1, beta2, eps, weight_decay, step, lr, gnorm_scale, n);
-            BNB_CHECK_RETURN(BNB_PEEK_LAST_ERROR());
-        }
-
-        kOptimizer32bit1State<T, OPTIMIZER><<<num_blocks, 1024>>>(
-            g, p, state1, unorm, max_unorm, param_norm, beta1, beta2, eps, weight_decay, step, lr, gnorm_scale,
-            skip_zeros, n
-        );
-        BNB_CHECK_RETURN(BNB_PEEK_LAST_ERROR());
-        break;
     case LION:
-        // in lion, the momentum update after the parameter update
-        kOptimizer32bit1State<T, OPTIMIZER><<<num_blocks, 1024>>>(
-            g, p, state1, unorm, max_unorm, param_norm, beta1, beta2, eps, weight_decay, step, lr, gnorm_scale,
-            skip_zeros, n
-        );
-        BNB_CHECK_RETURN(BNB_PEEK_LAST_ERROR());
-
         if (max_unorm > 0.0f) {
             BNB_CHECK_RETURN(BNB_DEVICE_MEMSET(unorm, 0, 1 * sizeof(float)));
             kPreconditionOptimizer32bit1State<T, OPTIMIZER, 4096, 8>
                 <<<num_blocks, 512>>>(g, p, state1, unorm, beta1, beta2, eps, weight_decay, step, lr, gnorm_scale, n);
             BNB_CHECK_RETURN(BNB_PEEK_LAST_ERROR());
         }
+
+        kOptimizer32bit1State<T, OPTIMIZER><<<num_blocks, 1024>>>(
+            g, p, state1, unorm, max_unorm, param_norm, beta1, beta2, eps, weight_decay, step, lr, gnorm_scale,
+            skip_zeros, n
+        );
+        BNB_CHECK_RETURN(BNB_PEEK_LAST_ERROR());
         break;
     }
 }

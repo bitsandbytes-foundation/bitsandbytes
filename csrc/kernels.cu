@@ -530,8 +530,9 @@ __global__ void
 
 template <typename T, int OPTIMIZER, int BLOCK_SIZE, int NUM_VALS>
 __launch_bounds__(BLOCK_SIZE / NUM_VALS, 1) __global__ void kPreconditionOptimizer32bit2State(
-    T* g, T* p, float* state1, float* state2, float* unorm, const float beta1, const float beta2, const float eps,
-    const float weight_decay, const int step, const float lr, const float gnorm_scale, const int n
+    T* g, T* p, float* state1, float* state2, float* unorm, const float beta1, const float beta2, const float beta3,
+    const float alpha, const float eps, const float weight_decay, const int step, const float lr,
+    const float gnorm_scale, const int n
 ) {
 
     const int n_full = (BLOCK_SIZE * (n / BLOCK_SIZE)) + (n % BLOCK_SIZE == 0 ? 0 : BLOCK_SIZE);
@@ -542,6 +543,7 @@ __launch_bounds__(BLOCK_SIZE / NUM_VALS, 1) __global__ void kPreconditionOptimiz
 
     float s1_vals[NUM_VALS];
     float s2_vals[NUM_VALS];
+    float s3_vals[NUM_VALS];
 
     const float correction1 = 1.0f / (1.0f - powf(beta1, step));
     const float correction2 = 1.0f / (1.0f - powf(beta2, step));
@@ -566,6 +568,11 @@ __launch_bounds__(BLOCK_SIZE / NUM_VALS, 1) __global__ void kPreconditionOptimiz
         __syncthreads();
         LoadFloat(temp_storage.loadf).Load(&(state2[i]), s2_vals, valid_items, 0.0f);
 
+        if (OPTIMIZER == ADEMAMIX) {
+            __syncthreads();
+            LoadFloat(temp_storage.loadf).Load(&(state1[n + i]), s3_vals, valid_items, 0.0f);
+        }
+
 #pragma unroll NUM_VALS
         for (unsigned int j = 0; j < NUM_VALS; j++)
             g_vals[j] = gnorm_scale * ((float)g_vals[j]);
@@ -582,6 +589,12 @@ __launch_bounds__(BLOCK_SIZE / NUM_VALS, 1) __global__ void kPreconditionOptimiz
                 s1_vals[j] *= s1_vals[j];                            // update l2 norm (update*update)
                 break;
             case ADEMAMIX:
+                s1_vals[j] = (s1_vals[j] * beta1) + ((1.0f - beta1) * ((float)g_vals[j]));
+                s3_vals[j] = (s3_vals[j] * beta3) + ((1.0f - beta3) * ((float)g_vals[j]));
+                s2_vals[j] = (s2_vals[j] * beta2) + ((1.0f - beta2) * (((float)g_vals[j]) * ((float)g_vals[j])));
+                s1_vals[j] = ((s1_vals[j] * correction1) + (alpha * s3_vals[j])) /
+                             (sqrtf(s2_vals[j] * correction2) + eps); // update
+                s1_vals[j] *= s1_vals[j];                             // update l2 norm (update*update)
                 break;
             }
         }
@@ -693,8 +706,10 @@ __launch_bounds__(TH, 1) __global__ void kOptimizer32bit2State(
                 if (weight_decay > 0.0f)
                     p_vals[j] = ((float)p_vals[j]) * (1.0f - (lr * weight_decay));
 
-                p_vals[j] = (float)p_vals[j] - lr * (((s1_vals[j] / correction1) + (alpha * s3_vals[j])) /
-                                                     ((sqrtf(s2_vals[j]) / correction2) + eps));
+                p_vals[j] = (float)p_vals[j] -
+                            update_scale * lr *
+                                (((s1_vals[j] / correction1) + (alpha * s3_vals[j])) /
+                                 ((sqrtf(s2_vals[j]) / correction2) + eps));
 
                 break;
             case ADAM:
@@ -738,6 +753,7 @@ __launch_bounds__(BLOCK_SIZE / NUM_VALS, 1) __global__ void kPreconditionOptimiz
     int valid_items = 0;
 
     T g_vals[NUM_VALS];
+    T p_vals[NUM_VALS];
 
     float s1_vals[NUM_VALS];
 
@@ -758,10 +774,17 @@ __launch_bounds__(BLOCK_SIZE / NUM_VALS, 1) __global__ void kPreconditionOptimiz
         Load(temp_storage.load).Load(&(g[i]), g_vals, valid_items, 0.0f);
         __syncthreads();
         LoadFloat(temp_storage.loadf).Load(&(state1[i]), s1_vals, valid_items, 0.0f);
+        if (weight_decay > 0.0f && OPTIMIZER != LION) {
+            __syncthreads();
+            Load(temp_storage.load).Load(&(p[i]), p_vals, valid_items, 0.0f);
+        }
 
 #pragma unroll NUM_VALS
-        for (unsigned int j = 0; j < NUM_VALS; j++)
+        for (unsigned int j = 0; j < NUM_VALS; j++) {
             g_vals[j] = gnorm_scale * ((float)g_vals[j]);
+            if (weight_decay > 0.0f && OPTIMIZER != LION)
+                g_vals[j] = (float)g_vals[j] + (((float)p_vals[j]) * weight_decay);
+        }
 
 #pragma unroll NUM_VALS
         for (unsigned int j = 0; j < NUM_VALS; j++) {
@@ -774,7 +797,8 @@ __launch_bounds__(BLOCK_SIZE / NUM_VALS, 1) __global__ void kPreconditionOptimiz
                 s1_vals[j] = s1_vals[j] * s1_vals[j];                     // update norm
                 break;
             case LION:
-                s1_vals[j] = s1_vals[j] * beta2 + ((1.0f - beta2) * (float)g_vals[j]); // state update
+                s1_vals[j] = (float)sgn(s1_vals[j] * beta1 + ((1.0f - beta1) * ((float)g_vals[j]))); // update value
+                s1_vals[j] = s1_vals[j] * s1_vals[j];                                                // update norm
                 break;
             case RMSPROP:
                 s1_vals[j] =
@@ -896,7 +920,8 @@ __launch_bounds__(TH, 1) __global__ void kOptimizer32bit1State(
                     break;
                 case ADAGRAD:
                     s1_vals[j] = s1_vals[j] + ((float)g_vals[j]) * ((float)g_vals[j]);
-                    p_vals[j] = ((float)p_vals[j]) - lr * __fdividef((float)g_vals[j], sqrtf((float)s1_vals[j]) + eps);
+                    p_vals[j] = ((float)p_vals[j]) -
+                                update_scale * (lr * __fdividef((float)g_vals[j], sqrtf((float)s1_vals[j]) + eps));
                     break;
                 }
             }
@@ -1655,8 +1680,8 @@ MAKE_Optimizer32bit1State(ADAGRAD, bnb_bfloat16)
 #define MAKE_PreconditionOptimizer32bit2State(oname, gtype)                                                            \
     template __global__ void kPreconditionOptimizer32bit2State<gtype, oname, 4096, 8>(                                 \
         gtype * g, gtype * p, float* state1, float* state2, float* unorm, const float beta1, const float beta2,        \
-        const float eps, const float weight_decay, const int step, const float lr, const float gnorm_scale,            \
-        const int n                                                                                                    \
+        const float beta3, const float alpha, const float eps, const float weight_decay, const int step,               \
+        const float lr, const float gnorm_scale, const int n                                                           \
     );
 
 MAKE_PreconditionOptimizer32bit2State(ADAM, float)
