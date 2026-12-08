@@ -613,8 +613,8 @@ def _gemm_4bit_use_custom_cuda(device_index, dtype, M, N, K):
                                      through M=256 there. Sub-wave shapes use the
                                      sm89 tiers below.
     """
-    # The fused kernels use 32-bit offsets into the packed weight.
-    if N * K >= 2**32:
+    # The fused kernels use 32-bit offsets into the weight, input and output.
+    if N * K >= 2**32 or M * K >= 2**31 or M * N >= 2**31:
         return False
 
     if M <= _GEMM_4BIT_CUSTOM_FLOOR_M:
@@ -870,8 +870,8 @@ def _gemm_4bit_use_custom_rocm(device_index, dtype, M, N, K):
 
     TODO: add MFMA kernels for CDNA; calibrate the gfx125x crossover.
     """
-    # The SIMT kernel uses 32-bit offsets into the packed weight.
-    if N * K >= 2**32:
+    # The SIMT kernel uses 32-bit offsets into the weight, input and output.
+    if N * K >= 2**32 or M * K >= 2**31 or M * N >= 2**31:
         return False
 
     if M <= _GEMM_4BIT_CUSTOM_FLOOR_M and dtype != torch.float32:

@@ -746,7 +746,7 @@ class TestQuantize4BitFunctional:
         if device not in ["cuda", "xpu"]:
             pytest.skip("This test is only for CUDA and XPU devices due to memory constraints.")
 
-        n = 2**31 + 1000 if device == "cuda" else 2**31 - 1
+        n = 2**31 + 1001 if device == "cuda" else 2**31 - 1
         start = 2**31 - 4 * blocksize
 
         A1 = torch.randn(n, device=device, dtype=dtype)
