@@ -270,12 +270,11 @@ template <typename T, int BLOCK_SIZE, int NUM_PER_TH, int STOCHASTIC, int DATA_T
 //__launch_bounds__(TH, 4)
 __global__ void kQuantizeBlockwise(
     float* code, T* __restrict__ const A, float* absmax, unsigned char* out, float* __restrict__ const rand,
-    const int rand_offset, const int n
+    const int rand_offset, const int64_t n
 ) {
-    // This can overflow, so we clamp to INT32_MAX. We won't have more elements than this.
-    const int n_full = min(gridDim.x * BLOCK_SIZE, INT32_MAX);
+    const int64_t n_full = static_cast<int64_t>(gridDim.x) * BLOCK_SIZE;
 
-    const int base_idx = blockIdx.x * BLOCK_SIZE;
+    const int64_t base_idx = static_cast<int64_t>(blockIdx.x) * BLOCK_SIZE;
     int valid_items = 0;
 
     T vals[NUM_PER_TH];
@@ -311,8 +310,8 @@ __global__ void kQuantizeBlockwise(
         for (int i = threadIdx.x; i < 256; i += blockDim.x)
             smem_code[i] = code[i];
 
-    for (int64_t i = base_idx; i < n_full; i += gridDim.x * BLOCK_SIZE) {
-        valid_items = min(BLOCK_SIZE, static_cast<int>(n - i));
+    for (int64_t i = base_idx; i < n_full; i += static_cast<int64_t>(gridDim.x) * BLOCK_SIZE) {
+        valid_items = static_cast<int>(min(static_cast<int64_t>(BLOCK_SIZE), n - i));
         local_abs_max = -FLT_MAX;
 
         __syncthreads();
@@ -388,7 +387,7 @@ __global__ void kQuantizeBlockwise(
 template <typename T, int QBLOCK_SIZE, int DATA_TYPE>
 __global__ void kQuantizeBlockwiseSmall(
     float* code, T* __restrict__ const A, float* absmax, unsigned char* out, float* __restrict__ const rand,
-    const int rand_offset, const int n
+    const int rand_offset, const int64_t n
 ) {
     static_assert(QBLOCK_SIZE <= BNB_WARP_SIZE * 2, "QBLOCK_SIZE too large for one warp");
 
@@ -398,7 +397,8 @@ __global__ void kQuantizeBlockwiseSmall(
     constexpr int NUM_QB = THREADS / THREADS_PER_QB;
     constexpr int TOTAL_VALUES = QBLOCK_SIZE * NUM_QB;
 
-    const int base_idx = blockIdx.x * TOTAL_VALUES;
+    const int64_t base_idx = static_cast<int64_t>(blockIdx.x) * TOTAL_VALUES;
+    const int valid_items = static_cast<int>(min(static_cast<int64_t>(TOTAL_VALUES), n - base_idx));
 
     T vals[NUM_PER_TH];
     unsigned char qvals[NUM_PER_TH / 2];
@@ -416,11 +416,10 @@ __global__ void kQuantizeBlockwiseSmall(
     __shared__ typename WarpReduce::TempStorage warp_reduce[NUM_QB];
     __shared__ float smem_absmax_value[NUM_QB];
 
-    const int qi = base_idx + qb_id * QBLOCK_SIZE;
-    const bool qb_valid = (qi < n);
+    const bool qb_valid = qb_id * QBLOCK_SIZE < valid_items;
 
     __syncthreads();
-    LoadT(loadt).Load(&(A[base_idx]), vals, min(TOTAL_VALUES, n - base_idx), (T)0.0f);
+    LoadT(loadt).Load(&(A[base_idx]), vals, valid_items, (T)0.0f);
 
     local_abs_max = -FLT_MAX;
 #pragma unroll NUM_PER_TH
@@ -432,7 +431,7 @@ __global__ void kQuantizeBlockwiseSmall(
     if (local_tid == 0) {
         if (qb_valid) {
             smem_absmax_value[qb_id] = 1.0f / local_abs_max;
-            absmax[blockIdx.x * NUM_QB + qb_id] = local_abs_max;
+            absmax[static_cast<int64_t>(blockIdx.x) * NUM_QB + qb_id] = local_abs_max;
         } else {
             smem_absmax_value[qb_id] = 0.0f;
         }
@@ -459,21 +458,22 @@ __global__ void kQuantizeBlockwiseSmall(
     }
 
     __syncthreads();
-    StoreChar(storec).Store(&(out[base_idx / 2]), qvals, min((TOTAL_VALUES + 1) / 2, (n - base_idx + 1) / 2));
+    StoreChar(storec).Store(&(out[base_idx / 2]), qvals, (valid_items + 1) / 2);
 }
 
 template <typename T, int TILE_SIZE, int THREADS, int NUM_PER_TH, int DATA_TYPE>
 __global__ void
-    kDequantizeBlockwise(float* code, unsigned char* A, float* absmax, T* out, const int blocksize, const int n) {
+    kDequantizeBlockwise(float* code, unsigned char* A, float* absmax, T* out, const int blocksize, const int64_t n) {
 
-    const int n_load = (gridDim.x * TILE_SIZE);
-    int valid_items_load = 0;
-    int valid_items_store = 0;
-    const int base_idx = (blockIdx.x * TILE_SIZE);
+    const int64_t base_idx = static_cast<int64_t>(blockIdx.x) * TILE_SIZE;
+    const int64_t n_in = (DATA_TYPE > 0) ? (n + 1) / 2 : n;
+    const int valid_items_load = static_cast<int>(min(static_cast<int64_t>(TILE_SIZE), n_in - base_idx));
+    const int valid_items_store = (DATA_TYPE > 0)
+                                      ? static_cast<int>(min(static_cast<int64_t>(TILE_SIZE * 2), n - base_idx * 2))
+                                      : valid_items_load;
 
     T vals[NUM_PER_TH * ((DATA_TYPE > 0) ? 2 : 1)];
     unsigned char qvals[NUM_PER_TH];
-    float local_abs_max = -FLT_MAX;
 
     typedef bnb_cub::BlockLoad<unsigned char, THREADS, NUM_PER_TH, bnb_cub::BLOCK_LOAD_WARP_TRANSPOSE> LoadChar;
     typedef bnb_cub::BlockStore<T, THREADS, NUM_PER_TH*((DATA_TYPE > 0) ? 2 : 1), bnb_cub::BLOCK_STORE_WARP_TRANSPOSE>
@@ -482,50 +482,39 @@ __global__ void
     __shared__ typename LoadChar::TempStorage loadchar;
     __shared__ typename StoreT::TempStorage storet;
 
-    for (int i = base_idx; i < n_load; i += gridDim.x * TILE_SIZE) {
-        if (DATA_TYPE > 0) {
-            // Cast n to int64_t to avoid overflow for large n
-            valid_items_load = min(TILE_SIZE, static_cast<int>((static_cast<int64_t>(n) + 1) / 2) - i);
-            valid_items_store = min(TILE_SIZE * 2, n - i * 2);
-        } else {
-            valid_items_load = min(TILE_SIZE, n - i);
-            valid_items_store = valid_items_load;
-        }
+    // Since blocksize will always be a power-of-2, we avoid more expensive
+    // division by the blocksize and instead use a shift operation.
+    // This is equivalent to (base_idx+threadId.x*NUM_PER_TH)/blocksize.
+    // Clamped so threads past the end of the last tile still read a valid absmax entry.
+    const float local_abs_max =
+        __ldg(&absmax[min(base_idx + threadIdx.x * NUM_PER_TH, n_in - 1) >> (31 - __clz(blocksize))]);
 
-        // Since blocksize will always be a power-of-2, we avoid more expensive
-        // division by the blocksize and instead use a shift operation.
-        // This is equivalent to (i+threadId.x*NUM_PER_TH)/blocksize.
-        local_abs_max = __ldg(&absmax[(i + threadIdx.x * NUM_PER_TH) >> (31 - __clz(blocksize))]);
+    LoadChar(loadchar).Load(&(A[base_idx]), qvals, valid_items_load, 128);
 
-        __syncthreads();
-        LoadChar(loadchar).Load(&(A[i]), qvals, valid_items_load, 128);
-
-        switch (DATA_TYPE) {
-        case General8bit:
+    switch (DATA_TYPE) {
+    case General8bit:
 // load code through read-only cache via __ldg
 #pragma unroll NUM_PER_TH
-            for (int j = 0; j < NUM_PER_TH; j++)
-                vals[j] = __ldg(&code[qvals[j]]) * local_abs_max;
-            break;
-        case FP4:
+        for (int j = 0; j < NUM_PER_TH; j++)
+            vals[j] = __ldg(&code[qvals[j]]) * local_abs_max;
+        break;
+    case FP4:
 #pragma unroll NUM_PER_TH
-            for (int j = 0; j < NUM_PER_TH; j++) {
-                vals[j * 2] = dDequantizeFP4Tree(qvals[j] >> 4) * local_abs_max;
-                vals[j * 2 + 1] = dDequantizeFP4Tree(qvals[j] & 0x0F) * local_abs_max;
-            }
-            break;
-        case NF4:
-#pragma unroll NUM_PER_TH
-            for (int j = 0; j < NUM_PER_TH; j++) {
-                vals[j * 2] = dDequantizeNF4(qvals[j] >> 4) * local_abs_max;
-                vals[j * 2 + 1] = dDequantizeNF4(qvals[j] & 0x0F) * local_abs_max;
-            }
-            break;
+        for (int j = 0; j < NUM_PER_TH; j++) {
+            vals[j * 2] = dDequantizeFP4Tree(qvals[j] >> 4) * local_abs_max;
+            vals[j * 2 + 1] = dDequantizeFP4Tree(qvals[j] & 0x0F) * local_abs_max;
         }
-
-        __syncthreads();
-        StoreT(storet).Store(&(out[(DATA_TYPE > 0) ? i * 2 : i]), vals, valid_items_store);
+        break;
+    case NF4:
+#pragma unroll NUM_PER_TH
+        for (int j = 0; j < NUM_PER_TH; j++) {
+            vals[j * 2] = dDequantizeNF4(qvals[j] >> 4) * local_abs_max;
+            vals[j * 2 + 1] = dDequantizeNF4(qvals[j] & 0x0F) * local_abs_max;
+        }
+        break;
     }
+
+    StoreT(storet).Store(&(out[(DATA_TYPE > 0) ? base_idx * 2 : base_idx]), vals, valid_items_store);
 }
 
 template <typename T, int OPTIMIZER, int BLOCK_SIZE, int NUM_VALS>
@@ -1346,7 +1335,8 @@ __launch_bounds__(1024, BNB_MAX_THREADS_PER_SM / 1024) __global__
     __shared__ T smem_row_absmax;
 
     const int row_id = blockIdx.x;
-    const T* row_data = A + (row_id * cols);
+    const int64_t row_offset = static_cast<int64_t>(row_id) * cols;
+    const T* row_data = A + row_offset;
 
     // Threads will read the row values in a striped access pattern and find a local absmax.
     T row_local_absmax = -FLT_MIN;
@@ -1378,9 +1368,9 @@ __launch_bounds__(1024, BNB_MAX_THREADS_PER_SM / 1024) __global__
         if constexpr (SPARSE_DECOMP) {
             // For sparse decomposition, we do not want to quantize the outliers.
             // Instead they're zeroed out.
-            out[row_id * cols + i] = fabs(val) < threshold ? __float2int_rn(val * scale) : 0;
+            out[row_offset + i] = fabs(val) < threshold ? __float2int_rn(val * scale) : 0;
         } else {
-            out[row_id * cols + i] = __float2int_rn(val * scale);
+            out[row_offset + i] = __float2int_rn(val * scale);
         }
     }
 }
@@ -1397,12 +1387,16 @@ template __global__ void kInt8VectorQuant<half, 1024, 1>(
 template <int ITEMS_PER_THREAD, int THREADS>
 __global__ void kdequant_mm_int32_fp16(
     int* __restrict__ const A, float* __restrict__ const rowStats, float* __restrict__ const colStats, half* out,
-    half* __restrict__ const bias, const int numRows, const int numCols, const int n
+    half* __restrict__ const bias, const int numRows, const int numCols
 ) {
-    const int n_out = numRows * numCols;
+    const int64_t n_out = static_cast<int64_t>(numRows) * numCols;
 
-    int block_offset = blockIdx.x * THREADS * ITEMS_PER_THREAD;
-    int thread_offset = threadIdx.x * ITEMS_PER_THREAD;
+    const int64_t block_offset = static_cast<int64_t>(blockIdx.x) * THREADS * ITEMS_PER_THREAD;
+    const int thread_offset = threadIdx.x * ITEMS_PER_THREAD;
+
+    // Row/col of the block's first element, so per-element indexing below stays 32-bit.
+    const int block_row = block_offset / numCols;
+    const unsigned int block_col = block_offset - static_cast<int64_t>(block_row) * numCols;
 
     int local_values[ITEMS_PER_THREAD];
     half local_output[ITEMS_PER_THREAD];
@@ -1414,22 +1408,20 @@ __global__ void kdequant_mm_int32_fp16(
     typedef bnb_cub::BlockLoad<int, THREADS, ITEMS_PER_THREAD, bnb_cub::BLOCK_LOAD_VECTORIZE> LoadInt32;
     __shared__ typename LoadInt32::TempStorage loadint32;
 
-    int row_idx, col_idx;
-
 #pragma unroll ITEMS_PER_THREAD
     for (int j = 0; j < ITEMS_PER_THREAD; ++j) {
+        const unsigned int local_idx = block_col + thread_offset + j;
+        const int row_idx = block_row + local_idx / numCols;
+        const int col_idx = local_idx % numCols;
 
-        row_idx = (block_offset + thread_offset + j) / numCols;
-        col_idx = (block_offset + thread_offset + j) % numCols;
-
-        local_colStats[j] = col_idx >= numCols ? 0.0f : __ldg(&colStats[col_idx]);
+        local_colStats[j] = __ldg(&colStats[col_idx]);
         local_rowStats[j] = row_idx >= numRows ? 0.0f : __ldg(&rowStats[row_idx]);
-        local_biasValue[j] = ((bias == nullptr) || col_idx >= numCols) ? 0.0f : __half2float(bias[col_idx]);
+        local_biasValue[j] = bias == nullptr ? 0.0f : __half2float(bias[col_idx]);
     }
 
     // Each block loads THREADS * ITEMS_PER_THREAD values from A
-    int valid_items =
-        block_offset + THREADS * ITEMS_PER_THREAD < n_out ? THREADS * ITEMS_PER_THREAD : n_out - block_offset;
+    const int valid_items =
+        static_cast<int>(min(static_cast<int64_t>(THREADS * ITEMS_PER_THREAD), n_out - block_offset));
     LoadInt32(loadint32).Load(&(A[block_offset]), local_values, valid_items, 0);
 
 #pragma unroll ITEMS_PER_THREAD
@@ -1441,9 +1433,8 @@ __global__ void kdequant_mm_int32_fp16(
 
 #pragma unroll ITEMS_PER_THREAD
     for (int j = 0; j < ITEMS_PER_THREAD; j++) {
-        int outIdx = block_offset + thread_offset + j;
-        if (outIdx < n_out) {
-            out[outIdx] = local_output[j];
+        if (thread_offset + j < valid_items) {
+            out[block_offset + thread_offset + j] = local_output[j];
         }
     }
 }
@@ -1607,7 +1598,7 @@ template __global__ void kgemm_4bit_inference_naive<float, 128, 32>(
 
 template __global__ void kdequant_mm_int32_fp16<4, 512>(
     int* __restrict__ const A, float* __restrict__ const rowStats, float* __restrict__ const colStats, half* out,
-    half* __restrict__ const bias, const int numRows, const int numCols, const int n
+    half* __restrict__ const bias, const int numRows, const int numCols
 );
 
 template __device__ unsigned char dQuantize<0>(float* smem_code, const float rand, float x);
@@ -1706,7 +1697,7 @@ template __global__ void kOptimizer32bit2State<bnb_bfloat16, ADEMAMIX>(
 #define MAKE_kQuantizeBlockwise(dtype, blocksize, num_per_thread, stochastic, data_type_name)                          \
     template __global__ void kQuantizeBlockwise<dtype, blocksize, num_per_thread, stochastic, data_type_name>(         \
         float* code, dtype* __restrict__ const A, float* absmax, unsigned char* out, float* __restrict__ const rand,   \
-        const int rand_offset, const int n                                                                             \
+        const int rand_offset, const int64_t n                                                                         \
     );
 
 MAKE_kQuantizeBlockwise(half, 4096, 4, 0, General8bit)
@@ -1781,7 +1772,7 @@ MAKE_kQuantizeBlockwise(bnb_bfloat16, 64, 2, 0, NF4)
 #define MAKE_kQuantizeBlockwiseSmall(dtype, qblock_size, data_type_name)                                               \
     template __global__ void kQuantizeBlockwiseSmall<dtype, qblock_size, data_type_name>(                              \
         float* code, dtype* __restrict__ const A, float* absmax, unsigned char* out, float* __restrict__ const rand,   \
-        const int rand_offset, const int n                                                                             \
+        const int rand_offset, const int64_t n                                                                         \
     );
 
 // QBLOCK_SIZE=32 instantiations
@@ -1801,31 +1792,31 @@ MAKE_kQuantizeBlockwiseSmall(float, 64, NF4)
 MAKE_kQuantizeBlockwiseSmall(bnb_bfloat16, 64, NF4)
 
 template __global__ void kDequantizeBlockwise<half, 512, 64, 8, FP4>(
-    float* code, unsigned char* A, float* absmax, half* out, const int blocksize, const int n
+    float* code, unsigned char* A, float* absmax, half* out, const int blocksize, const int64_t n
 );
 template __global__ void kDequantizeBlockwise<half, 512, 64, 8, General8bit>(
-    float* code, unsigned char* A, float* absmax, half* out, const int blocksize, const int n
+    float* code, unsigned char* A, float* absmax, half* out, const int blocksize, const int64_t n
 );
 template __global__ void kDequantizeBlockwise<half, 512, 64, 8, NF4>(
-    float* code, unsigned char* A, float* absmax, half* out, const int blocksize, const int n
+    float* code, unsigned char* A, float* absmax, half* out, const int blocksize, const int64_t n
 );
 template __global__ void kDequantizeBlockwise<float, 512, 64, 8, FP4>(
-    float* code, unsigned char* A, float* absmax, float* out, const int blocksize, const int n
+    float* code, unsigned char* A, float* absmax, float* out, const int blocksize, const int64_t n
 );
 template __global__ void kDequantizeBlockwise<float, 512, 64, 8, General8bit>(
-    float* code, unsigned char* A, float* absmax, float* out, const int blocksize, const int n
+    float* code, unsigned char* A, float* absmax, float* out, const int blocksize, const int64_t n
 );
 template __global__ void kDequantizeBlockwise<float, 512, 64, 8, NF4>(
-    float* code, unsigned char* A, float* absmax, float* out, const int blocksize, const int n
+    float* code, unsigned char* A, float* absmax, float* out, const int blocksize, const int64_t n
 );
 template __global__ void kDequantizeBlockwise<bnb_bfloat16, 512, 64, 8, FP4>(
-    float* code, unsigned char* A, float* absmax, bnb_bfloat16* out, const int blocksize, const int n
+    float* code, unsigned char* A, float* absmax, bnb_bfloat16* out, const int blocksize, const int64_t n
 );
 template __global__ void kDequantizeBlockwise<bnb_bfloat16, 512, 64, 8, General8bit>(
-    float* code, unsigned char* A, float* absmax, bnb_bfloat16* out, const int blocksize, const int n
+    float* code, unsigned char* A, float* absmax, bnb_bfloat16* out, const int blocksize, const int64_t n
 );
 template __global__ void kDequantizeBlockwise<bnb_bfloat16, 512, 64, 8, NF4>(
-    float* code, unsigned char* A, float* absmax, bnb_bfloat16* out, const int blocksize, const int n
+    float* code, unsigned char* A, float* absmax, bnb_bfloat16* out, const int blocksize, const int64_t n
 );
 
 #define MAKE_OptimizerStatic8bit2StateBlockwise(oname, gtype, block_size, num_per_thread)                              \
