@@ -9,4 +9,4 @@ DYNAMIC_LIBRARY_SUFFIX = {
 
 PACKAGE_DIR = Path(__file__).parent
 PACKAGE_GITHUB_URL = "https://github.com/TimDettmers/bitsandbytes"
-NONPYTORCH_DOC_URL = "https://github.com/TimDettmers/bitsandbytes/blob/main/docs/source/nonpytorchcuda.mdx"
+NONPYTORCH_DOC_URL = "https://huggingface.co/docs/bitsandbytes/main/en/installation"

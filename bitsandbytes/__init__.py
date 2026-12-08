@@ -53,7 +53,7 @@ def _import_backends():
     """
     Discover and autoload all available backends installed as separate packages.
     Packages with an entrypoint for "bitsandbytes.backends" will be loaded.
-    Inspired by PyTorch implementation: https://pytorch.org/tutorials/prototype/python_extension_autoload.html
+    Inspired by PyTorch implementation: https://docs.pytorch.org/tutorials/unstable/python_extension_autoload.html
     """
     from importlib.metadata import entry_points
 
