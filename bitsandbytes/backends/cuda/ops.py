@@ -22,9 +22,12 @@ def _setup_ctypes(names, argtypes, restype=None):
 
 # 4-bit/8-bit dequantize: (code, A, absmax, out, blocksize, numel, stream)
 _setup_ctypes(
-    [f"cdequantize_blockwise_{d}_{q}" for d in ("fp32", "bf16", "fp16") for q in ("nf4", "fp4")]
-    + [f"cdequantize_blockwise_{d}" for d in ("fp32", "bf16", "fp16")],
+    [f"cdequantize_blockwise_{d}{q}" for d in ("fp32", "bf16", "fp16") for q in ("", "_fp4", "_nf4")],
     [ct.c_void_p] * 4 + [ct.c_int32, ct.c_int32, ct.c_void_p],
+)
+_setup_ctypes(
+    [f"cdequantize_blockwise_{d}{q}_i64" for d in ("fp32", "bf16", "fp16") for q in ("", "_fp4", "_nf4")],
+    [ct.c_void_p] * 4 + [ct.c_int32, ct.c_int64, ct.c_void_p],
 )
 
 # 4-bit GEMM: (A, B, absmax, absmax_8bit, absmax_code, absmax_offset, out, bias, M, N, K, blocksize, quant_type, stream)
@@ -60,9 +63,8 @@ _setup_ctypes(
 
 # 4-bit/8-bit blockwise quantize: (code, A, absmax, out, blocksize, n)
 _setup_ctypes(
-    [f"cquantize_blockwise_{d}_{q}" for d in ("fp32", "bf16", "fp16") for q in ("nf4", "fp4")]
-    + [f"cquantize_blockwise_{d}" for d in ("fp32", "bf16", "fp16")],
-    [ct.c_void_p] * 4 + [ct.c_int32, ct.c_int32],
+    [f"cquantize_blockwise_{d}{q}" for d in ("fp32", "bf16", "fp16") for q in ("", "_fp4", "_nf4")],
+    [ct.c_void_p] * 4 + [ct.c_int32, ct.c_int64],
 )
 
 
@@ -377,6 +379,9 @@ def _dequantize_blockwise_impl(
     else:
         raise ValueError(f"Blockwise dequantization only supports 16/32-bit floats, but got {dtype}")
 
+    if A.numel() > 2**31 - 1:
+        fn = getattr(lib, f"{fn.__name__}_i64")
+
     with _cuda_device_of(A):
         fn(
             code.data_ptr(),
@@ -486,6 +491,9 @@ def _dequantize_4bit_impl(
             fn = lib.cdequantize_blockwise_fp32_nf4
     else:
         raise ValueError(f"Blockwise 4bit dequantization only supports 16/32-bit floats, but got {dtype}")
+
+    if out.numel() > 2**31 - 1:
+        fn = getattr(lib, f"{fn.__name__}_i64")
 
     with _cuda_device_of(A):
         fn(
@@ -605,6 +613,10 @@ def _gemm_4bit_use_custom_cuda(device_index, dtype, M, N, K):
                                      through M=256 there. Sub-wave shapes use the
                                      sm89 tiers below.
     """
+    # The fused kernels use 32-bit offsets into the weight, input and output.
+    if N * K >= 2**32 or M * K >= 2**31 or M * N >= 2**31:
+        return False
+
     if M <= _GEMM_4BIT_CUSTOM_FLOOR_M:
         return True
 
@@ -858,6 +870,10 @@ def _gemm_4bit_use_custom_rocm(device_index, dtype, M, N, K):
 
     TODO: add MFMA kernels for CDNA; calibrate the gfx125x crossover.
     """
+    # The SIMT kernel uses 32-bit offsets into the weight, input and output.
+    if N * K >= 2**32 or M * K >= 2**31 or M * N >= 2**31:
+        return False
+
     if M <= _GEMM_4BIT_CUSTOM_FLOOR_M and dtype != torch.float32:
         return True
 

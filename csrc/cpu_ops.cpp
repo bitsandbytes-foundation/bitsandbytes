@@ -363,8 +363,8 @@ void dequantizeBlockwise4bitCpu(
             __m512 lut = DATA_TYPE == 1 ? set_fp4_lut() : set_nf4_lut();
             constexpr auto k_step = VEC_LEN / 2; // 8
             BNB_OMP_PARALLEL_FOR
-            for (int block_idx = 0; block_idx < dim_0; ++block_idx) {
-                for (int k = 0; k < input_dim_1; k += k_step) {
+            for (long long block_idx = 0; block_idx < dim_0; ++block_idx) {
+                for (long long k = 0; k < input_dim_1; k += k_step) {
                     const uint8_t* p = &A[block_idx * input_dim_1 + k];
                     auto scale_idx = k * 2 / blocksize;
                     auto vscales = _mm512_set1_ps((float)absmax[block_idx * absmax_dim_1 + scale_idx]);

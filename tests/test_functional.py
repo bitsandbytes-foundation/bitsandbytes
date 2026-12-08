@@ -182,26 +182,32 @@ class Test8BitBlockwiseQuantizeFunctional:
     def test_dynamic_blockwise_quantization_large(self, device, dtype, blocksize):
         """
         Test that we can successfully quantize a large tensor. Note that the following limitations apply:
-        - On CUDA/XPU/ROCm, the maximum number of elements is limited to 2**31 - 1 due to int32 indexing in C++ kernels.
+        - On XPU, the maximum number of elements is limited to 2**31 - 1 due to int32 indexing in C++ kernels.
         - On CPU, there is a significantly higher memory overhead for the quantization, so we skip this test.
-        - Verification of the accuracy for dequantization has too high memory overhead for this test.
+        - Only the last blocks are checked against a separate quantization of them, to limit memory use.
         """
         if device not in ["cuda", "xpu"]:
             pytest.skip("This test is only for CUDA and XPU devices due to memory constraints.")
 
-        data = torch.randn(2**31 - 1, device=device, dtype=dtype)
-        q_data, q_stats = F.quantize_blockwise(data, blocksize=blocksize)
+        n = 2**31 + 1000 if device == "cuda" else 2**31 - 1
+        start = 2**31 - 4 * blocksize
 
-        assert q_data is not None
+        data = torch.randn(n, device=device, dtype=dtype)
+        q_data, q_stats = F.quantize_blockwise(data, blocksize=blocksize)
+        q_tail, q_tail_stats = F.quantize_blockwise(data[start:], blocksize=blocksize)
+
         assert q_data.dtype == torch.uint8
-        assert q_data.numel() == data.numel()
+        assert q_data.numel() == n
+        assert torch.equal(q_data[start:], q_tail)
+        assert torch.equal(q_stats.absmax[start // blocksize :], q_tail_stats.absmax)
 
         # Dequant
         del data
         dq = F.dequantize_blockwise(q_data, q_stats)
 
         assert dq.dtype == dtype
-        assert dq.numel() == q_data.numel()
+        assert dq.numel() == n
+        assert torch.equal(dq[start:], F.dequantize_blockwise(q_tail, q_tail_stats))
 
     @pytest.mark.skipif("cpu" not in get_available_devices(), reason="CPU is required")
     @pytest.mark.parametrize("hidden", [128])
@@ -731,28 +737,34 @@ class TestQuantize4BitFunctional:
     def test_4bit_quant_large(self, device, dtype, quant_type, blocksize):
         """
         Test that we can successfully quantize a large tensor. Note that the following limitations apply:
-        - On CUDA/XPU/ROCm, the maximum number of elements is limited to 2**31 - 1 due to int32 indexing in C++ kernels.
+        - On XPU, the maximum number of elements is limited to 2**31 - 1 due to int32 indexing in C++ kernels.
         - On CUDA, this test requires ~10GiB of memory for fp32
         - On CPU, there is a significantly higher memory overhead for the quantization, so we skip this test.
-        - Verification of the accuracy for dequantization has too high memory overhead for this test.
+        - Only the last blocks are checked against a separate quantization of them, to limit memory use.
         """
 
         if device not in ["cuda", "xpu"]:
             pytest.skip("This test is only for CUDA and XPU devices due to memory constraints.")
 
-        A1 = torch.randn(2**31 - 1, device=device, dtype=dtype)
-        qa, SA = F.quantize_4bit(A1, blocksize=blocksize, quant_type=quant_type)
+        n = 2**31 + 1001 if device == "cuda" else 2**31 - 1
+        start = 2**31 - 4 * blocksize
 
-        assert qa is not None
+        A1 = torch.randn(n, device=device, dtype=dtype)
+        qa, SA = F.quantize_4bit(A1, blocksize=blocksize, quant_type=quant_type)
+        qa_tail, SA_tail = F.quantize_4bit(A1[start:], blocksize=blocksize, quant_type=quant_type)
+
         assert qa.dtype == torch.uint8
-        assert qa.numel() == (2**31 - 1 + 1) // 2  # each byte holds 2 quantized values
+        assert qa.numel() == (n + 1) // 2  # each byte holds 2 quantized values
+        assert torch.equal(qa[start // 2 :], qa_tail)
+        assert torch.equal(SA.absmax[start // blocksize :], SA_tail.absmax)
 
         # Dequant
         del A1
         dq = F.dequantize_4bit(qa, SA)
 
         assert dq.dtype == dtype
-        assert dq.numel() == 2**31 - 1
+        assert dq.numel() == n
+        assert torch.equal(dq[start:], F.dequantize_4bit(qa_tail, SA_tail))
 
     # @pytest.mark.parametrize("quant_type", ['fp4', 'nf4'])
     @pytest.mark.parametrize("quant_type", ["nf4"])
