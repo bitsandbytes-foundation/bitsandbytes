@@ -1457,7 +1457,8 @@ __global__ void kgemm_4bit_inference_naive(
     const int warp_idx = threadIdx.x / BNB_WARP_SIZE;
     const int warp_lane = threadIdx.x % BNB_WARP_SIZE;
     const int row_B = (THREADS / BNB_WARP_SIZE) * blockIdx.x + warp_idx;
-    const int offset_B = ldb * row_B;
+    // Clamp row_B so trailing warps (row_B >= M) still read a valid absmax entry without branching.
+    const int offset_B = ldb * min(row_B, M - 1);
     const int num_values_8bit = num_values_4bit / 2;
     float local_C = 0.0f;
 
