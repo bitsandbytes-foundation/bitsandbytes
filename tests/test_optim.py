@@ -165,8 +165,8 @@ optimizer_names_32bit = [
 @pytest.mark.parametrize("dim2", [32, 1024, 4097, 1], ids=id_formatter("dim2"))
 @pytest.mark.parametrize("device", get_available_devices(), ids=id_formatter("device"))
 def test_optimizer32bit(dim1, dim2, gtype, optim_name, device):
-    if device == "cpu" and optim_name.startswith("paged_"):
-        pytest.skip("Paged optimizers are not meaningful on CPU")
+    if device not in ("cuda", "xpu") and optim_name.startswith("paged_"):
+        pytest.skip(f"Paged optimizers are not meaningful on {device}")
 
     if optim_name.startswith("paged_") and sys.platform == "win32":
         pytest.skip("Paged optimizers can have issues on Windows.")
@@ -290,6 +290,151 @@ def test_lion32bit_weight_decay(dim1, dim2, gtype, device):
             # keep 16-bit params from drifting apart across steps (see test_optimizer32bit)
             p1.data = p1.data.to(p2.dtype).float()
             p2.copy_(p1.data)
+
+
+# Decoupled weight decay scales the previous parameter, not the update:
+# p_new = p_old * (1 - lr * wd) + update, as in torch.optim.AdamW.
+str2optimizers_weight_decay = {
+    "adamw": (torch.optim.AdamW, bnb.optim.AdamW),
+    "ademamix": (bnb.optim.ademamix._ReferenceAdEMAMix, bnb.optim.AdEMAMix),
+}
+
+str2optimizers_weight_decay_8bit = {
+    "adamw8bit_blockwise": bnb.optim.AdamW8bit,
+    "ademamix8bit_blockwise": bnb.optim.AdEMAMix8bit,
+}
+
+
+@pytest.mark.parametrize("optim_name", list(str2optimizers_weight_decay), ids=id_formatter("opt"))
+@pytest.mark.parametrize("dim1", [1024], ids=id_formatter("dim1"))
+@pytest.mark.parametrize("dim2", [32, 1024], ids=id_formatter("dim2"))
+@pytest.mark.parametrize("device", get_available_devices(), ids=id_formatter("device"))
+def test_optimizer32bit_weight_decay(dim1, dim2, optim_name, device):
+    # A large lr * wd makes the two decay orderings differ by ~1e-3, well above the
+    # kernel's own error. fp32 only: the ordering doesn't depend on the storage dtype.
+    lr, weight_decay = 0.1, 0.1
+
+    p1 = torch.randn(dim1, dim2, device=device) * 0.1
+    p2 = p1.clone()
+
+    ref_cls, bnb_cls = str2optimizers_weight_decay[optim_name]
+    torch_optimizer = ref_cls([p1], lr=lr, weight_decay=weight_decay)
+    bnb_optimizer = bnb_cls([p2], lr=lr, weight_decay=weight_decay)
+
+    for _ in range(k):
+        g = torch.randn(dim1, dim2, device=device) * 0.01
+        p1.grad = g.clone()
+        p2.grad = g.clone()
+
+        bnb_optimizer.step()
+        torch_optimizer.step()
+
+        assert_most_approx_close(p1, p2, atol=1e-4, rtol=1e-3, max_error_count=0)
+
+
+@pytest.mark.parametrize("optim_name", list(str2optimizers_weight_decay_8bit), ids=id_formatter("opt"))
+@pytest.mark.parametrize("dim1", [1024], ids=id_formatter("dim1"))
+@pytest.mark.parametrize("dim2", [32, 1024], ids=id_formatter("dim2"))
+@pytest.mark.parametrize("device", get_available_devices(), ids=id_formatter("device"))
+def test_optimizer8bit_weight_decay(dim1, dim2, optim_name, device):
+    # State quantization error hides the difference over many steps, so check a single
+    # step from a fresh optimizer, where the state is exact and the update has a closed
+    # form: -lr * g / (|g| + eps), scaled by (1 + alpha * (1 - beta3)) for AdEMAMix.
+    if device == "mps":
+        pytest.skip("8-bit optimizers are not implemented for MPS")
+
+    lr, weight_decay, eps = 0.1, 0.1, 1e-8
+
+    p0 = torch.randn(dim1, dim2, device=device) * 0.1
+    p = p0.clone()
+    g = torch.randn(dim1, dim2, device=device) * 0.01
+
+    bnb_optimizer = str2optimizers_weight_decay_8bit[optim_name]([p], lr=lr, weight_decay=weight_decay, eps=eps)
+    p.grad = g.clone()
+    bnb_optimizer.step()
+
+    update = -lr * g / (g.abs() + eps)
+    if optim_name.startswith("ademamix"):
+        group = bnb_optimizer.param_groups[0]
+        alpha = group["alpha"]
+        beta3 = group["betas"][2]
+        update = update * (1.0 + alpha * (1.0 - beta3))
+
+    expected = p0 * (1.0 - lr * weight_decay) + update
+
+    torch.testing.assert_close(p, expected, atol=1e-5, rtol=1e-4)
+
+
+skip_zeros_optimizers = {
+    "adam": lambda pxx: bnb.optim.Adam(pxx, lr=0.01, weight_decay=0.1),
+    "adam8bit_blockwise": lambda pxx: bnb.optim.Adam8bit(pxx, lr=0.01, weight_decay=0.1, min_8bit_size=0),
+    "momentum": lambda pxx: bnb.optim.SGD(pxx, lr=0.01, momentum=0.9, weight_decay=0.1),
+    "momentum8bit_blockwise": lambda pxx: bnb.optim.SGD8bit(
+        pxx, lr=0.01, momentum=0.9, weight_decay=0.1, min_8bit_size=0
+    ),
+    "rmsprop": lambda pxx: bnb.optim.RMSprop(pxx, lr=0.01, alpha=0.9, weight_decay=0.1),
+    "rmsprop8bit_blockwise": lambda pxx: bnb.optim.RMSprop8bit(
+        pxx, lr=0.01, alpha=0.9, weight_decay=0.1, min_8bit_size=0
+    ),
+    "lion": lambda pxx: bnb.optim.Lion(pxx, lr=0.01, weight_decay=0.1),
+    "lion8bit_blockwise": lambda pxx: bnb.optim.Lion8bit(pxx, lr=0.01, weight_decay=0.1, min_8bit_size=0),
+    "ademamix": lambda pxx: bnb.optim.AdEMAMix(pxx, lr=0.01, weight_decay=0.1),
+    "ademamix8bit_blockwise": lambda pxx: bnb.optim.AdEMAMix8bit(pxx, lr=0.01, weight_decay=0.1, min_8bit_size=0),
+}
+
+
+@pytest.mark.parametrize("optim_name", list(skip_zeros_optimizers), ids=id_formatter("opt"))
+@pytest.mark.parametrize("gtype", [torch.float32, torch.float16], ids=describe_dtype)
+@pytest.mark.parametrize("device", get_available_devices(), ids=id_formatter("device"))
+@pytest.mark.skipif(not get_available_devices(), reason="No device")
+def test_skip_zeros(optim_name, gtype, device):
+    """With `skip_zeros=True`, elements whose gradient is exactly 0 must be left untouched
+    (no weight decay, no state update), while all other elements get exactly the same
+    update as with `skip_zeros=False`.
+    """
+    if device != "xpu":
+        # CUDA only honors skip_zeros in some kernels (e.g. it is ignored by AdEMAMix and the 8-bit
+        # 2-state kernels), and CPU raises NotImplementedError. Only the Triton kernels implement it fully.
+        pytest.skip(f"skip_zeros is not fully supported on {device}")
+
+    dim1, dim2 = 1024, 32
+
+    # Generate everything up-front so that both runs below see bit-identical inputs.
+    torch.manual_seed(1337)
+    p_init = (torch.randn(dim1, dim2, dtype=gtype) * 0.1).to(device)
+    warmup_grads = [(torch.randn(dim1, dim2, dtype=gtype) * 0.01).to(device) for _ in range(k)]
+    zeros = (torch.rand(dim1, dim2) < 0.5).to(device)
+    g = (torch.randn(dim1, dim2, dtype=gtype) * 0.01).to(device)
+    g[zeros] = 0.0
+
+    def run(skip_zeros):
+        mng = bnb.optim.GlobalOptimManager.get_instance()
+        mng.initialize()
+        p = p_init.clone()
+        if skip_zeros:
+            mng.override_config(p, "skip_zeros", True)
+        optimizer = skip_zeros_optimizers[optim_name]([p])
+
+        # Warm up with dense gradients so the states are populated and non-trivial.
+        for warmup_grad in warmup_grads:
+            p.grad = warmup_grad.clone()
+            optimizer.step()
+
+        before = p.clone()
+        p.grad = g.clone()
+        optimizer.step()
+        return before, p.clone()
+
+    before_ref, p_ref = run(skip_zeros=False)
+    before_skip, p_skip = run(skip_zeros=True)
+
+    assert torch.equal(before_ref, before_skip), "warm-up is not deterministic"
+
+    # Guard against a vacuous test: without skip_zeros the zero-gradient elements do move.
+    assert not torch.equal(p_ref[zeros], before_ref[zeros]), "test is vacuous"
+
+    torch.testing.assert_close(p_skip[zeros], before_skip[zeros], rtol=0, atol=0)
+    torch.testing.assert_close(p_skip[~zeros], p_ref[~zeros], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("dim1", [1024], ids=id_formatter("dim1"))
@@ -577,9 +722,9 @@ def test_benchmark_blockwise(dim1, dim2, gtype, optim_name, device):
 
 ademamix_state_dict_opts = [
     ("AdEMAMix8bit", lambda p: bnb.optim.AdEMAMix8bit(p, lr=1e-3)),
-    ("AdEMAMix32bit", lambda p: bnb.optim.AdEMAMix(p, lr=1e-3)),
+    ("AdEMAMix32bit", lambda p: bnb.optim.AdEMAMix32bit(p, lr=1e-3)),
     ("AdEMAMix8bit_scheduled", lambda p: bnb.optim.AdEMAMix8bit(p, lr=1e-3, t_alpha=100, t_beta3=100)),
-    ("AdEMAMix32bit_scheduled", lambda p: bnb.optim.AdEMAMix(p, lr=1e-3, t_alpha=100, t_beta3=100)),
+    ("AdEMAMix32bit_scheduled", lambda p: bnb.optim.AdEMAMix32bit(p, lr=1e-3, t_alpha=100, t_beta3=100)),
 ]
 
 
