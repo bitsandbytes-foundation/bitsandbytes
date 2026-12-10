@@ -27,7 +27,7 @@ We provide official support for NVIDIA GPUs, AMD GPUs, Intel XPUs, Apple Silicon
 These are the minimum requirements for `bitsandbytes` across all platforms. Please be aware that some compute platforms may impose more strict requirements.
 
 * Python >= 3.10
-* PyTorch >= 2.4
+* PyTorch >= 2.6
 
 > [!NOTE]
 > Windows ARM64 requires Python >= 3.12, as earlier Python versions do not provide official ARM64 Windows builds.
@@ -50,18 +50,18 @@ This is the most straightforward and recommended installation option.
 
 The currently distributed `bitsandbytes` packages are built with the following configurations:
 
-| **OS**             | **CUDA Toolkit** | **Host Compiler**    | **Targets**
-|--------------------|------------------|----------------------|--------------
-| **Linux x86-64**   | 11.8 - 12.6      | GCC 11.2             | sm60, sm70, sm75, sm80, sm86, sm89, sm90
-| **Linux x86-64**   | 12.8             | GCC 11.2             | sm70, sm75, sm80, sm86, sm89, sm90, sm100, sm120
-| **Linux x86-64**   | 13.0 - 13.2      | GCC 11.2             | sm75, sm80, sm86, sm89, sm90, sm100, sm120
-| **Linux aarch64**  | 11.8 - 12.6      | GCC 11.2             | sm75, sm80, sm90
-| **Linux aarch64**  | 12.8             | GCC 11.2             | sm75, sm80, sm90, sm100, sm120
-| **Linux aarch64**  | 13.0 - 13.2      | GCC 11.2             | sm75, sm80, sm90, sm100, sm110, sm120, sm121
-| **Windows x86-64** | 11.8 - 12.6      | MSVC 19.43+ (VS2022) | sm50, sm60, sm75, sm80, sm86, sm89, sm90
-| **Windows x86-64** | 12.8             | MSVC 19.43+ (VS2022) | sm70, sm75, sm80, sm86, sm89, sm90, sm100, sm120
-| **Windows x86-64** | 13.0 - 13.2      | MSVC 19.43+ (VS2022) | sm75, sm80, sm86, sm89, sm90, sm100, sm120
-| **Windows arm64**  | 13.4             | MSVC 19.51+ (VS2026) | sm121
+| **OS**             | **CUDA Toolkit**  | **Host Compiler**    | **Targets**
+|--------------------|-------------------|----------------------|-------------------------------------------------
+| **Linux x86-64**   | 11.8, 12.4 - 12.6 | GCC 11.2             | sm60, sm70, sm75, sm80, sm86, sm89, sm90
+| **Linux x86-64**   | 12.8              | GCC 11.2             | sm70, sm75, sm80, sm86, sm89, sm90, sm100, sm120
+| **Linux x86-64**   | 13.0 - 13.5       | GCC 11.2             | sm75, sm80, sm86, sm89, sm90, sm100, sm120
+| **Linux aarch64**  | 12.6              | GCC 11.2             | sm75, sm80, sm90
+| **Linux aarch64**  | 12.8              | GCC 11.2             | sm75, sm80, sm90, sm100, sm120
+| **Linux aarch64**  | 13.0 - 13.5       | GCC 11.2             | sm75, sm80, sm90, sm100, sm110, sm120, sm121
+| **Windows x86-64** | 11.8, 12.4 - 12.6 | MSVC 19.43+ (VS2022) | sm60, sm70, sm75, sm80, sm86, sm89, sm90
+| **Windows x86-64** | 12.8              | MSVC 19.43+ (VS2022) | sm70, sm75, sm80, sm86, sm89, sm90, sm100, sm120
+| **Windows x86-64** | 13.0 - 13.5       | MSVC 19.43+ (VS2022) | sm75, sm80, sm86, sm89, sm90, sm100, sm120
+| **Windows arm64**  | 13.4 - 13.5       | MSVC 19.51+ (VS2026) | sm100, sm120, sm121
 
 The Linux build has a minimum glibc version of 2.24.
 

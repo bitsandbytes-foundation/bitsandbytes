@@ -21,23 +21,9 @@ import bitsandbytes as bnb
 
 
 def _current_accelerator_type():
-    if hasattr(torch, "accelerator") and torch.accelerator.is_available():
+    if torch.accelerator.is_available():
         return str(torch.accelerator.current_accelerator())
-    if hasattr(torch, "xpu") and torch.xpu.is_available():
-        return "xpu"
-    if torch.cuda.is_available():
-        return "cuda"
     return "cpu"
-
-
-def _set_device_index(index: int, device_type: str):
-    if hasattr(torch, "accelerator"):
-        torch.accelerator.set_device_index(index)
-        return
-    if device_type == "cuda":
-        torch.cuda.set_device(index)
-    elif device_type == "xpu" and hasattr(torch, "xpu") and hasattr(torch.xpu, "set_device"):
-        torch.xpu.set_device(index)
 
 
 def _get_device_and_backend():
@@ -64,7 +50,7 @@ def main():
     device_type, backend = _get_device_and_backend()
     dist.init_process_group(backend=backend)
     rank = dist.get_rank()
-    _set_device_index(rank, device_type)
+    torch.accelerator.set_device_index(rank)
 
     errors = []
 
