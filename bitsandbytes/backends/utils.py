@@ -1,4 +1,6 @@
+import functools
 from importlib.metadata import metadata
+import logging
 
 from packaging import version
 import torch
@@ -10,6 +12,8 @@ try:
     triton_available = True
 except ImportError:
     triton_available = False
+
+logger = logging.getLogger(__name__)
 
 
 # Cache 4-bit dequantization code tensors per (quant_type, device).
@@ -23,6 +27,18 @@ def _get_4bit_code(quant_type: str, device: torch.device) -> torch.Tensor:
 
         _code_4bit_cache[key] = get_4bit_type(quant_type, device=device)
     return _code_4bit_cache[key]
+
+
+@functools.cache
+def _warn_gemm_4bit_unaligned(N: int, K: int, blocksize: int) -> None:
+    logger.warning(
+        "gemm_4bit: inner dimension K=%d of weight shape (%d, %d) is not a multiple of blocksize=%d, "
+        "falling back to slower implementation.",
+        K,
+        N,
+        K,
+        blocksize,
+    )
 
 
 def get_gaudi_sw_version():
