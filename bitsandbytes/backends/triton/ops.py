@@ -77,9 +77,6 @@ def quantize_4bit(
     blocks = -(n // -blocksize)
     paired_blocks = -(n // -(blocksize * 2))
 
-    # Packed element count promised by the fake kernel.
-    packed_elems = (n + 1) // (quant_storage.itemsize * 2)
-
     # One byte per pair of elements, rounded up so the view() to quant_storage is valid.
     nbytes = n - n // 2
     nbytes += -nbytes % quant_storage.itemsize
@@ -94,7 +91,7 @@ def quantize_4bit(
     packed = out
 
     if quant_storage != torch.uint8:
-        packed = out.view(-1).view(quant_storage)[:packed_elems].unsqueeze(1)
+        packed = out.view(-1).view(quant_storage).unsqueeze(1)
 
     return packed, absmax[:blocks].float()
 
