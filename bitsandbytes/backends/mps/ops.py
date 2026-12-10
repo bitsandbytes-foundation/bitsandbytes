@@ -135,7 +135,8 @@ def _(
     quant_type: str,
     quant_storage: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if blocksize in (64, 128, 256, 512) and (k := _get_kernel()) is not None:
+    # The Hub kernel takes the element count as a 32-bit int.
+    if blocksize in (64, 128, 256, 512) and A.numel() < 2**31 and (k := _get_kernel()) is not None:
         packed, absmax = k.quantize_4bit(A.contiguous(), blocksize, _QUANT_MAP[quant_type])
         packed = packed.view(quant_storage).unsqueeze(1)
         return packed, absmax
@@ -153,9 +154,9 @@ def _dequantize_4bit_impl(
     if A.dtype != torch.uint8:
         A = A.view(torch.uint8)
 
-    # Use HF Hub kernel when supported.
-    if blocksize in (64, 128, 256, 512) and (k := _get_kernel()) is not None:
-        numel = prod(shape)
+    # Use HF Hub kernel when supported. It takes the element count as a 32-bit int.
+    numel = prod(shape)
+    if blocksize in (64, 128, 256, 512) and numel < 2**31 and (k := _get_kernel()) is not None:
         out = k.dequantize_4bit(A, absmax, blocksize, _QUANT_MAP[quant_type], numel, dtype)
         return out.reshape(shape)
 
@@ -198,7 +199,14 @@ def _gemv_4bit_impl(
     code: torch.Tensor,
     blocksize: int,
 ) -> torch.Tensor:
-    if blocksize in (64, 128, 256) and (k := _get_kernel()) is not None:
+    # The Hub GEMV kernel indexes absmax per row, so blocks must not straddle rows,
+    # and uses 32-bit offsets into the packed weight.
+    if (
+        blocksize in (64, 128, 256)
+        and shapeB[1] % blocksize == 0
+        and shapeB[0] * shapeB[1] < 2**32
+        and (k := _get_kernel()) is not None
+    ):
         if B.dtype != torch.uint8:
             B = B.view(torch.uint8)
 
@@ -264,7 +272,13 @@ def _(
         )
 
     # Use HF Hub kernel when supported for GEMV.
-    if M == 1 and blocksize in (64, 128, 256) and (k := _get_kernel()) is not None:
+    if (
+        M == 1
+        and blocksize in (64, 128, 256)
+        and K % blocksize == 0
+        and N * K < 2**32
+        and (k := _get_kernel()) is not None
+    ):
         if B.dtype != torch.uint8:
             B = B.view(torch.uint8)
         result = k.gemv_4bit(A, B, absmax.view(N, -1), N, blocksize, _QUANT_MAP[quant_type])

@@ -383,17 +383,6 @@ def test_linear4bit_torch_compile(
     ):
         pytest.xfail("Regression in torch==2.6.0 on Linux aarch64 CPU")
 
-    if (
-        not fullgraph
-        and quant_type == "fp4"
-        and compute_dtype == torch.bfloat16
-        and bias
-        and device == "cpu"
-        and platform.system() == "Darwin"
-        and torch.__version__ < (2, 6)
-    ):
-        pytest.xfail("precision diverges on macos cpu")
-
     dim = 256
 
     torch.compiler.reset()
