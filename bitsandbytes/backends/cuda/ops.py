@@ -1009,7 +1009,7 @@ def _(
         if use_custom and K % blocksize != 0:
             # Only warn when misalignment is what costs us the fused kernel; when the
             # heuristic picks the fallback anyway (larger M, e.g. training), it doesn't.
-            _warn_gemm_4bit_unaligned(K, blocksize)
+            _warn_gemm_4bit_unaligned(N, K, blocksize)
             use_custom = False
 
     if not use_custom:

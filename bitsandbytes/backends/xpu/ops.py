@@ -185,7 +185,7 @@ def _(
                 out = out + bias
             return out
 
-        _warn_gemm_4bit_unaligned(K, blocksize)
+        _warn_gemm_4bit_unaligned(shapeB[0], K, blocksize)
 
     return _gemm_4bit_default_impl(
         A,
