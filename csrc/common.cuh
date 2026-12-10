@@ -87,7 +87,7 @@
 // Reference: CUDA Programming Guide, Technical Specifications per Compute Capability
 #if __CUDA_ARCH__ == 750
 #define BNB_MAX_THREADS_PER_SM 1024
-#elif __CUDA_ARCH__ >= 860 && __CUDA_ARCH__ <= 890
+#elif (__CUDA_ARCH__ >= 860 && __CUDA_ARCH__ <= 890) || (__CUDA_ARCH__ >= 1200 && __CUDA_ARCH__ < 1300)
 #define BNB_MAX_THREADS_PER_SM 1536
 #else
 #define BNB_MAX_THREADS_PER_SM 2048
