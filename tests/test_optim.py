@@ -514,6 +514,58 @@ def test_override_config_after_register(device):
     assert adam.state[p2]["state1"].dtype == torch.uint8
 
 
+@pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.skipif(not get_available_devices(), reason="No device")
+def test_module_override_is_scoped_to_its_optimizer(device):
+    """A module override (e.g. the optim_bits=32 that bnb.nn.StableEmbedding registers) must only
+    apply to the optimizer that owns that module's parameter. It must not be applied to whatever
+    parameter happens to sit at the same (group, index) position in another optimizer.
+    """
+    if device == "mps":
+        pytest.skip("8-bit optimizers are not implemented for MPS")
+
+    mng = bnb.optim.GlobalOptimManager.get_instance()
+    mng.initialize()
+
+    emb_model = bnb.nn.StableEmbedding(1024, 64).to(device)
+    emb_optim = bnb.optim.Adam8bit(emb_model.parameters(), min_8bit_size=0)
+    emb_model(torch.tensor([1, 2, 3], device=device)).sum().backward()
+    emb_optim.step()
+    # The override itself still works for the owning optimizer.
+    assert emb_optim.state[emb_model.weight]["state1"].dtype == torch.float32
+
+    # An unrelated optimizer whose first parameter is at the same (0, 0) position.
+    other = torch.nn.Linear(256, 256, device=device)
+    other_optim = bnb.optim.Adam8bit(other.parameters(), min_8bit_size=0)
+    other(torch.randn(4, 256, device=device)).sum().backward()
+    other_optim.step()
+
+    assert other_optim.state[other.weight]["state1"].dtype == torch.uint8
+    assert other_optim.state[other.bias]["state1"].dtype == torch.uint8
+
+
+def test_module_override_does_not_keep_module_alive():
+    """Registering a module override must not keep the module (and its weight) alive forever."""
+    import gc
+    import weakref
+
+    mng = bnb.optim.GlobalOptimManager.get_instance()
+    mng.initialize()
+
+    emb = bnb.nn.StableEmbedding(1024, 64)
+    emb_ref = weakref.ref(emb)
+    del emb
+    gc.collect()
+
+    assert emb_ref() is None
+
+    # Dead entries are dropped the next time an optimizer resolves overrides.
+    p = torch.nn.Parameter(torch.randn(8, 8))
+    p.grad = torch.randn_like(p)
+    bnb.optim.Adam8bit([p]).step()
+    assert mng.module_weight_config_triple == []
+
+
 optimizer_names_8bit = [
     "adam8bit_blockwise",
     "lion8bit_blockwise",

@@ -8,6 +8,7 @@ from itertools import chain
 import logging
 from typing import Optional
 import warnings
+import weakref
 
 import torch
 
@@ -115,7 +116,26 @@ class GlobalOptimManager:
                     self.pid2config[id(p)] = key_value_dict
 
     def register_module_override(self, module, param_name, config):
-        self.module_weight_config_triple.append((module, param_name, config))
+        # Hold the module weakly. bnb.nn.Embedding / StableEmbedding register themselves here
+        # on construction, and a strong reference would keep every such module (and its
+        # weight) alive for the lifetime of the process.
+        self.module_weight_config_triple.append((weakref.ref(module), param_name, config))
+
+    def _live_module_overrides(self):
+        """Yield (module, param_name, config) for registered modules that are still alive.
+
+        Entries whose module has been garbage collected are dropped.
+        """
+        alive = []
+        for module_ref, param_name, config in self.module_weight_config_triple:
+            # Entries appended directly (not through register_module_override) may hold the
+            # module itself rather than a weak reference.
+            module = module_ref() if isinstance(module_ref, weakref.ref) else module_ref
+            if module is None:
+                continue
+            alive.append((module_ref, param_name, config))
+            yield module, param_name, config
+        self.module_weight_config_triple[:] = alive
 
 
 class Optimizer8bit(torch.optim.Optimizer):
@@ -140,6 +160,10 @@ class Optimizer8bit(torch.optim.Optimizer):
         self.page_mng = F.GlobalPageManager.get_instance()
 
         self.mng = GlobalOptimManager.get_instance()
+        # Module overrides (register_module_override) resolved for *this* optimizer's
+        # parameters, keyed by (group index, param index). Kept per optimizer so they do not
+        # leak into other optimizers whose parameters happen to sit at the same positions.
+        self._module_override_configs = {}
         self.non_castable_tensor_keys = {
             "qmap1",
             "qmap2",
@@ -288,7 +312,9 @@ class Optimizer8bit(torch.optim.Optimizer):
                                 self.state[p][k] = v.to(p.device)
 
     def check_overrides(self):
-        for module, attr, config in self.mng.module_weight_config_triple:
+        if not hasattr(self, "_module_override_configs"):
+            self._module_override_configs = {}
+        for module, attr, config in self.mng._live_module_overrides():
             pmodule = getattr(module, attr)
             assert pmodule is not None
             assert isinstance(pmodule, torch.Tensor) or isinstance(pmodule, torch.Parameter)
@@ -299,11 +325,12 @@ class Optimizer8bit(torch.optim.Optimizer):
                 for pindex, p in enumerate(group["params"]):
                     if found:
                         break
-                    if id(p) == id(pmodule):
-                        # found the matching parameter
-                        # init override
-                        self.mng.pid2config[id(p)] = config
-                        self.mng.index2config[(gindex, pindex)] = self.mng.pid2config[id(p)]
+                    if p is pmodule:
+                        # Found the matching parameter. Record the override on this optimizer
+                        # only: the global index2config/pid2config tables are shared by every
+                        # optimizer in the process and keyed by position / id(), so writing
+                        # there would apply this config to unrelated parameters.
+                        self._module_override_configs[(gindex, pindex)] = config
                         found = True
 
     @torch.no_grad()
@@ -360,6 +387,10 @@ class Optimizer8bit(torch.optim.Optimizer):
 
         if (gindex, pindex) in self.mng.index2config:
             config.update(self.mng.index2config[(gindex, pindex)])
+
+        module_override = getattr(self, "_module_override_configs", {}).get((gindex, pindex))
+        if module_override is not None:
+            config.update(module_override)
 
         # Also check pid2config as a fallback so that override_config works
         # regardless of whether it was called before or after register_parameters.
