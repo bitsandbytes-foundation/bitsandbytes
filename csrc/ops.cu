@@ -100,8 +100,9 @@ void dequantizeBlockwise(
 template <typename T, int OPTIMIZER>
 void optimizer32bit(
     T* g, T* p, float* state1, float* state2, float* unorm, float max_unorm, float param_norm, const float beta1,
-    const float beta2, const float beta3, const float alpha, const float eps, const float weight_decay, const int step,
-    const float lr, const float gnorm_scale, bool skip_zeros, const int n
+    const float beta2, const float one_minus_beta1, const float one_minus_beta2, const float beta3, const float alpha,
+    const float eps, const float weight_decay, const int step, const float lr, const float gnorm_scale, bool skip_zeros,
+    const int n
 ) {
     int num_blocks = n / 4096;
     num_blocks = n % 4096 == 0 ? num_blocks : num_blocks + 1;
@@ -126,29 +127,33 @@ void optimizer32bit(
     case ADAGRAD:
         if (max_unorm > 0.0f) {
             BNB_CHECK_RETURN(BNB_DEVICE_MEMSET(unorm, 0, 1 * sizeof(float)));
-            kPreconditionOptimizer32bit1State<T, OPTIMIZER, 4096, 8>
-                <<<num_blocks, 512>>>(g, p, state1, unorm, beta1, beta2, eps, weight_decay, step, lr, gnorm_scale, n);
+            kPreconditionOptimizer32bit1State<T, OPTIMIZER, 4096, 8><<<num_blocks, 512>>>(
+                g, p, state1, unorm, beta1, beta2, one_minus_beta1, one_minus_beta2, eps, weight_decay, step, lr,
+                gnorm_scale, n
+            );
             BNB_CHECK_RETURN(BNB_PEEK_LAST_ERROR());
         }
 
         kOptimizer32bit1State<T, OPTIMIZER><<<num_blocks, 1024>>>(
-            g, p, state1, unorm, max_unorm, param_norm, beta1, beta2, eps, weight_decay, step, lr, gnorm_scale,
-            skip_zeros, n
+            g, p, state1, unorm, max_unorm, param_norm, beta1, beta2, one_minus_beta1, one_minus_beta2, eps,
+            weight_decay, step, lr, gnorm_scale, skip_zeros, n
         );
         BNB_CHECK_RETURN(BNB_PEEK_LAST_ERROR());
         break;
     case LION:
         // in lion, the momentum update after the parameter update
         kOptimizer32bit1State<T, OPTIMIZER><<<num_blocks, 1024>>>(
-            g, p, state1, unorm, max_unorm, param_norm, beta1, beta2, eps, weight_decay, step, lr, gnorm_scale,
-            skip_zeros, n
+            g, p, state1, unorm, max_unorm, param_norm, beta1, beta2, one_minus_beta1, one_minus_beta2, eps,
+            weight_decay, step, lr, gnorm_scale, skip_zeros, n
         );
         BNB_CHECK_RETURN(BNB_PEEK_LAST_ERROR());
 
         if (max_unorm > 0.0f) {
             BNB_CHECK_RETURN(BNB_DEVICE_MEMSET(unorm, 0, 1 * sizeof(float)));
-            kPreconditionOptimizer32bit1State<T, OPTIMIZER, 4096, 8>
-                <<<num_blocks, 512>>>(g, p, state1, unorm, beta1, beta2, eps, weight_decay, step, lr, gnorm_scale, n);
+            kPreconditionOptimizer32bit1State<T, OPTIMIZER, 4096, 8><<<num_blocks, 512>>>(
+                g, p, state1, unorm, beta1, beta2, one_minus_beta1, one_minus_beta2, eps, weight_decay, step, lr,
+                gnorm_scale, n
+            );
             BNB_CHECK_RETURN(BNB_PEEK_LAST_ERROR());
         }
         break;
@@ -660,9 +665,9 @@ template void dequantizeBlockwise<bnb_bfloat16, NF4>(
 #define MAKE_optimizer32bit(name, gtype)                                                                               \
     template void optimizer32bit<gtype, name>(                                                                         \
         gtype * g, gtype * p, float* state1, float* state2, float* unorm, float max_unorm, float param_norm,           \
-        const float beta1, const float beta2, const float beta3, const float alpha, const float eps,                   \
-        const float weight_decay, const int step, const float lr, const float gnorm_scale, const bool skip_zeros,      \
-        const int n                                                                                                    \
+        const float beta1, const float beta2, const float one_minus_beta1, const float one_minus_beta2,                \
+        const float beta3, const float alpha, const float eps, const float weight_decay, const int step,               \
+        const float lr, const float gnorm_scale, const bool skip_zeros, const int n                                    \
     );
 
 MAKE_optimizer32bit(ADAM, half) MAKE_optimizer32bit(ADAM, float) MAKE_optimizer32bit(ADAM, bnb_bfloat16) MAKE_optimizer32bit(MOMENTUM, half) MAKE_optimizer32bit(MOMENTUM, float) MAKE_optimizer32bit(MOMENTUM, bnb_bfloat16) MAKE_optimizer32bit(RMSPROP, half) MAKE_optimizer32bit(RMSPROP, float) MAKE_optimizer32bit(RMSPROP, bnb_bfloat16) MAKE_optimizer32bit(

@@ -39,15 +39,17 @@ __global__ void kOptimizer32bit2State(
 
 template <typename T, int OPTIMIZER, int BLOCK_SIZE, int NUM_VALS>
 __global__ void kPreconditionOptimizer32bit1State(
-    T* g, T* p, float* state1, float* unorm, const float beta1, const float beta2, const float eps,
-    const float weight_decay, const int step, const float lr, const float gnorm_scale, const int n
+    T* g, T* p, float* state1, float* unorm, const float beta1, const float beta2, const float one_minus_beta1,
+    const float one_minus_beta2, const float eps, const float weight_decay, const int step, const float lr,
+    const float gnorm_scale, const int n
 );
 
 template <typename T, int OPTIMIZER>
 __global__ void kOptimizer32bit1State(
     T* g, T* p, float* state1, float* unorm, const float max_unorm, const float param_norm, const float beta1,
-    const float beta2, const float eps, const float weight_decay, const int step, const float lr,
-    const float gnorm_scale, const bool skip_zeros, const int n
+    const float beta2, const float one_minus_beta1, const float one_minus_beta2, const float eps,
+    const float weight_decay, const int step, const float lr, const float gnorm_scale, const bool skip_zeros,
+    const int n
 );
 
 template <typename T, int OPTIMIZER, int BLOCK_SIZE, int N_PER_TH>
