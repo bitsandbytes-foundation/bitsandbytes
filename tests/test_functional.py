@@ -15,6 +15,7 @@ from tests.helpers import (
     get_test_dims,
     id_formatter,
     is_supported_on_hpu,
+    skip_if_mi200_fp16_denorm,
 )
 
 torch.set_printoptions(precision=5, sci_mode=False, linewidth=120, edgeitems=20, threshold=10000)
@@ -1006,6 +1007,9 @@ class TestQuantize4BitFunctional:
             and version.parse(torch.__version__).release == (2, 8, 0)
         ):
             pytest.skip("Regression: CPU crash on Windows with torch 2.8.0")
+
+        if dtype == torch.float16:
+            skip_if_mi200_fp16_denorm(device, "the fp16 torch.matmul reference flushes subnormal inputs to zero")
 
         dims = 4
         dims = get_test_dims(0, 8192, n=dims)
