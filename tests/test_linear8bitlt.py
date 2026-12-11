@@ -23,7 +23,7 @@ HAS_FP16_WEIGHTS_NON_DEPRECATED = [False]
 
 
 # contributed by Alex Borzunov, see:
-# https://github.com/bigscience-workshop/petals/blob/main/tests/test_linear8bitlt.py
+# https://github.com/bigscience-workshop/petals/blob/74d8cda8c4a55c73c61624ffe7bfdb5c79911891/tests/test_linear8bitlt.py
 @pytest.mark.parametrize("device", get_available_devices())
 def test_linear_no_igemmlt(device):
     linear = torch.nn.Linear(1024, 3072)
