@@ -7,7 +7,7 @@ import torch
 from torch import nn
 
 import bitsandbytes as bnb
-from tests.helpers import get_available_devices, id_formatter, is_supported_on_hpu
+from tests.helpers import get_available_devices, id_formatter, is_supported_on_hpu, skip_if_mi200_fp16_denorm
 
 
 @contextlib.contextmanager
@@ -78,6 +78,8 @@ def test_linear8bitlt_inference(device, threshold):
 @pytest.mark.parametrize("device", get_available_devices())
 @pytest.mark.parametrize("threshold", [0.0, 2.0])
 def test_linear8bitlt_no_fp16_weights(device, threshold):
+    skip_if_mi200_fp16_denorm(device, "the fp16 input gradient is computed with the BF16 alternate GEMM")
+
     l1 = (
         bnb.nn.Linear8bitLt(
             32,

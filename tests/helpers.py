@@ -4,12 +4,37 @@ from itertools import product
 import os
 import random
 from typing import Any
+import warnings
 
+import pytest
 import torch
 
-from bitsandbytes.cextension import HIP_ENVIRONMENT
+from bitsandbytes.cextension import HIP_ENVIRONMENT, ROCM_GPU_ARCH
 
 test_dims_rng = random.Random(42)
+
+ROCBLAS_MI200_FP16_DENORM_DOCS = (
+    "https://rocm.docs.amd.com/projects/rocBLAS/en/develop/reference/enumerations.html (rocblas_gemm_flags_fp16_alt_impl), "
+    "https://rocm.docs.amd.com/projects/rocBLAS/en/develop/conceptual/rocblas-design-notes.html"
+    "#instinct-mi200-gfx90a-considerations"
+)
+
+
+def skip_if_mi200_fp16_denorm(device, what: str):
+    """Skip a test whose fp16 GEMM results are altered by the documented MI200 (gfx90a) denormal behavior.
+
+    MI200 MFMA_F16 instructions flush subnormal fp16 inputs/outputs to zero, and fp16 GEMMs in the
+    backward pass use the BF16-based alternate implementation, which has reduced accuracy.
+    """
+    if not (HIP_ENVIRONMENT and device == "cuda" and ROCM_GPU_ARCH == "gfx90a"):
+        return
+    reason = (
+        f"Skipping on gfx90a (MI200): {what}. MI200 MFMA_F16 instructions flush subnormal fp16 data to zero, "
+        f"and backward-pass fp16 GEMMs use the reduced-accuracy BF16 alternate implementation. "
+        f"See {ROCBLAS_MI200_FP16_DENORM_DOCS}"
+    )
+    warnings.warn(reason, UserWarning, stacklevel=2)
+    pytest.skip(reason)
 
 
 TRUE_FALSE = (True, False)
