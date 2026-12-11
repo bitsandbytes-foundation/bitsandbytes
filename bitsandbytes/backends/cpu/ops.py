@@ -401,7 +401,9 @@ def _optimizer_update_32bit_cpu(
 
         mixed_momentum = (m1 / correction1) + (alpha * m2)
         adaptive_term = (nu.sqrt() / correction2) + eps
-        p_float.add_(mixed_momentum / adaptive_term, alpha=-lr)
+        update = mixed_momentum / adaptive_term
+        update_scale = _compute_update_norm_and_scale(update, unorm_vec, max_unorm, param_norm)
+        p_float.add_(update, alpha=-lr * update_scale)
 
     elif optimizer_name in ("momentum", "lars"):
         # SGD with momentum / LARS (1-state)
@@ -416,12 +418,13 @@ def _optimizer_update_32bit_cpu(
         p_float.add_(state1, alpha=-lr * update_scale)
 
     elif optimizer_name == "lion":
-        # Lion (2-state sign update)
+        # Lion (1-state sign update)
         if weight_decay > 0.0:
             p_float.mul_(1.0 - lr * weight_decay)
 
-        update = state1.mul(beta1).add(g_float, alpha=1.0 - beta1)
-        p_float.add_(update.sign(), alpha=-lr)
+        update = state1.mul(beta1).add(g_float, alpha=1.0 - beta1).sign()
+        update_scale = _compute_update_norm_and_scale(update, unorm_vec, max_unorm, param_norm)
+        p_float.add_(update, alpha=-lr * update_scale)
 
         state1.mul_(beta2).add_(g_float, alpha=1.0 - beta2)
 
@@ -440,7 +443,8 @@ def _optimizer_update_32bit_cpu(
         state1.addcmul_(g_wd, g_wd, value=1.0)
 
         update = g_wd / (state1.sqrt() + eps)
-        p_float.add_(update, alpha=-lr)
+        update_scale = _compute_update_norm_and_scale(update, unorm_vec, max_unorm, param_norm)
+        p_float.add_(update, alpha=-lr * update_scale)
 
     else:
         raise ValueError(f"Unsupported optimizer for CPU: {optimizer_name}")

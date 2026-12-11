@@ -43,6 +43,8 @@ def _optimizer_precondition_2state_32bit(
     unorm_ptr,
     beta1: tl.constexpr,
     beta2: tl.constexpr,
+    beta3,
+    alpha,
     eps: tl.constexpr,
     weight_decay: tl.constexpr,
     step,
@@ -61,7 +63,7 @@ def _optimizer_precondition_2state_32bit(
     offsets = block_start_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE * N_PER_TH)
     mask = offsets < n_elements
 
-    g_vals = tl.load(g_ptr + offsets, mask=mask, other=0.0)
+    g_vals = tl.load(g_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
     s1_vals = tl.load(state1_ptr + offsets, mask=mask, other=0.0)
     s2_vals = tl.load(state2_ptr + offsets, mask=mask, other=0.0)
 
@@ -82,7 +84,15 @@ def _optimizer_precondition_2state_32bit(
         update_norm = update_vals * update_vals
 
     elif OPTIMIZER_ID == 5:  # ADEMAMIX
-        update_norm = s1_vals
+        s3_vals = tl.load(state1_ptr + n_elements + offsets, mask=mask, other=0.0)
+        s1_vals = s1_vals * beta1 + (1.0 - beta1) * g_vals
+        s3_vals = s3_vals * beta3 + (1.0 - beta3) * g_vals
+        s2_vals = s2_vals * beta2 + (1.0 - beta2) * g_vals * g_vals
+
+        mixed_momentum = (s1_vals * correction1) + (alpha * s3_vals)
+        adaptive_term = tl.sqrt(s2_vals * correction2) + eps
+        update_vals = mixed_momentum / adaptive_term
+        update_norm = update_vals * update_vals
 
     total_norm = tl.sum(tl.where(mask, update_norm, 0.0))
 
@@ -98,6 +108,8 @@ def _optimizer_precondition_1state_32bit(
     unorm_ptr,
     beta1: tl.constexpr,
     beta2: tl.constexpr,
+    beta3,
+    alpha,
     eps: tl.constexpr,
     weight_decay,
     step,
@@ -116,22 +128,27 @@ def _optimizer_precondition_1state_32bit(
     offsets = block_start_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE * N_PER_TH)
     mask = offsets < n_elements
 
-    g_vals = tl.load(g_ptr + offsets, mask=mask, other=0.0)
+    g_vals = tl.load(g_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
     s1_vals = tl.load(state1_ptr + offsets, mask=mask, other=0.0)
 
     g_vals = gnorm_scale * g_vals
 
+    # Coupled (L2) weight decay for MOMENTUM/LARS, RMSPROP, ADAGRAD; LION uses decoupled decay.
+    if OPTIMIZER_ID != 4 and weight_decay > 0.0:
+        p_vals = tl.load(p_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+        g_vals = g_vals + p_vals * weight_decay
+
     if OPTIMIZER_ID == 0:  # MOMENTUM
         if step == 1:
-            # Cast to fp32 to avoid type mismatch: s1_vals is fp32 but g_vals may be fp16.
-            s1_vals = g_vals.to(tl.float32)
+            s1_vals = g_vals
         else:
             s1_vals = s1_vals * beta1 + g_vals
         update_norm = s1_vals * s1_vals
 
     elif OPTIMIZER_ID == 4:  # LION
-        s1_vals = s1_vals * beta2 + (1.0 - beta2) * g_vals
-        update_norm = s1_vals
+        momentum_update = s1_vals * beta1 + (1.0 - beta1) * g_vals
+        update_vals = tl.where(momentum_update > 0, 1.0, tl.where(momentum_update < 0, -1.0, 0.0))
+        update_norm = update_vals * update_vals
 
     elif OPTIMIZER_ID == 1:  # RMSPROP
         s1_vals = s1_vals * beta1 + (1.0 - beta1) * g_vals * g_vals
@@ -231,7 +248,7 @@ def _optimizer_update_2state_32bit_triton_kernel(
 
         mixed_momentum = (s1_vals / correction1) + (alpha * s3_vals)
         adaptive_term = (tl.sqrt(s2_vals) / correction2) + eps
-        p_vals = p_vals - lr * (mixed_momentum / adaptive_term)
+        p_vals = p_vals - update_scale * lr * (mixed_momentum / adaptive_term)
 
     if SKIP_ZEROS:
         p_vals = tl.where(nonzero_grad, p_vals, p_prev)
@@ -335,7 +352,7 @@ def _optimizer_update_1state_32bit_triton_kernel(
     elif OPTIMIZER_ID == 2:  # ADAGRAD
         s1_vals = s1_vals + g_vals * g_vals
 
-        update_val = lr * g_vals / (tl.sqrt(s1_vals) + eps)
+        update_val = update_scale * lr * g_vals / (tl.sqrt(s1_vals) + eps)
         p_vals = p_vals - update_val
 
     if SKIP_ZEROS:
@@ -417,15 +434,14 @@ def optimizer_update_32bit_impl(
     beta1_step = beta1**step
     beta2_step = beta2**step
 
-    if optimizer_name == "lion":
-        fn_update[grid](
+    if max_unorm > 0.0:
+        unorm_vec.zero_()
+        fn_preprocess[grid](
             g,
             p,
             state1,
             state2,
             unorm_vec,
-            max_unorm,
-            param_norm,
             beta1,
             beta2,
             beta3,
@@ -437,7 +453,6 @@ def optimizer_update_32bit_impl(
             beta2_step,
             lr,
             gnorm_scale,
-            skip_zeros,
             p.numel(),
             optimizer_id,
             BLOCK_SIZE,
@@ -445,81 +460,32 @@ def optimizer_update_32bit_impl(
             num_warps=2,
         )
 
-        if max_unorm > 0.0:
-            unorm_vec.zero_()
-            fn_preprocess[grid](
-                g,
-                p,
-                state1,
-                state2,
-                unorm_vec,
-                beta1,
-                beta2,
-                eps,
-                weight_decay,
-                step,
-                beta1_step,
-                beta2_step,
-                lr,
-                gnorm_scale,
-                p.numel(),
-                optimizer_id,
-                BLOCK_SIZE,
-                N_PER_TH,
-                num_warps=2,
-            )
-
-    else:
-        if max_unorm > 0.0:
-            unorm_vec.zero_()
-            fn_preprocess[grid](
-                g,
-                p,
-                state1,
-                state2,
-                unorm_vec,
-                beta1,
-                beta2,
-                eps,
-                weight_decay,
-                step,
-                beta1_step,
-                beta2_step,
-                lr,
-                gnorm_scale,
-                p.numel(),
-                optimizer_id,
-                BLOCK_SIZE,
-                N_PER_TH,
-                num_warps=2,
-            )
-
-        fn_update[grid](
-            g,
-            p,
-            state1,
-            state2,
-            unorm_vec,
-            max_unorm,
-            param_norm,
-            beta1,
-            beta2,
-            beta3,
-            alpha,
-            eps,
-            weight_decay,
-            step,
-            beta1_step,
-            beta2_step,
-            lr,
-            gnorm_scale,
-            skip_zeros,
-            p.numel(),
-            optimizer_id,
-            BLOCK_SIZE,
-            N_PER_TH,
-            num_warps=2,
-        )
+    fn_update[grid](
+        g,
+        p,
+        state1,
+        state2,
+        unorm_vec,
+        max_unorm,
+        param_norm,
+        beta1,
+        beta2,
+        beta3,
+        alpha,
+        eps,
+        weight_decay,
+        step,
+        beta1_step,
+        beta2_step,
+        lr,
+        gnorm_scale,
+        skip_zeros,
+        p.numel(),
+        optimizer_id,
+        BLOCK_SIZE,
+        N_PER_TH,
+        num_warps=2,
+    )
 
 
 ###########################################

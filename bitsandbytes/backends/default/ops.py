@@ -381,6 +381,8 @@ def _optimizer_precondition_32bit(
     unorm_vec: torch.Tensor,
     beta1: float,
     beta2: float,
+    beta3: float,
+    alpha: float,
     eps: float,
     weight_decay: float,
     step: int,
@@ -390,7 +392,10 @@ def _optimizer_precondition_32bit(
 ):
     """Preprocessing optimizer, computing update norm"""
 
-    g_vals = gnorm_scale * g
+    g_vals = (gnorm_scale * g).float()
+    # Coupled (L2) weight decay for MOMENTUM/LARS, RMSPROP, ADAGRAD; LION uses decoupled decay.
+    if optimizer_id in [0, 1, 2] and weight_decay > 0.0:
+        g_vals = g_vals + p.float() * weight_decay
 
     if optimizer_id == 3:  # ADAM
         correction1 = 1.0 / (1.0 - beta1**step)
@@ -406,7 +411,21 @@ def _optimizer_precondition_32bit(
         update_norm = update_vals * update_vals
 
     elif optimizer_id == 5:  # ADEMAMIX
-        update_norm = state1
+        s1_vals = state1[0]
+        s3_vals = state1[1]
+        s2_vals = state2
+
+        m1 = s1_vals * beta1 + (1.0 - beta1) * g_vals
+        m2 = s3_vals * beta3 + (1.0 - beta3) * g_vals
+        nu = s2_vals * beta2 + (1.0 - beta2) * g_vals * g_vals
+
+        correction1 = 1.0 - beta1**step
+        correction2 = sqrt(1.0 - beta2**step)
+
+        mixed_momentum = (m1 / correction1) + (alpha * m2)
+        adaptive_term = (torch.sqrt(nu) / correction2) + eps
+        update_vals = mixed_momentum / adaptive_term
+        update_norm = update_vals * update_vals
 
     elif optimizer_id == 0:  # MOMENTUM
         if step == 1:
@@ -416,8 +435,9 @@ def _optimizer_precondition_32bit(
         update_norm = s1_vals * s1_vals
 
     elif optimizer_id == 4:  # LION
-        s1_vals = state1 * beta2 + (1.0 - beta2) * g_vals
-        update_norm = s1_vals
+        momentum_update = state1 * beta1 + (1.0 - beta1) * g_vals
+        update_vals = torch.sign(momentum_update)
+        update_norm = update_vals * update_vals
 
     elif optimizer_id == 1:  # RMSPROP
         s1_vals = state1 * beta1 + (1.0 - beta1) * g_vals * g_vals
@@ -508,7 +528,7 @@ def _optimizer_update_32bit(
 
         mixed_momentum = (m1 / correction1) + (alpha * m2)
         adaptive_term = (torch.sqrt(nu) / correction2) + eps
-        p_vals = p_vals - lr * (mixed_momentum / adaptive_term)
+        p_vals = p_vals - update_scale * lr * (mixed_momentum / adaptive_term)
 
         state1[0].copy_(m1)
         state1[1].copy_(m2)
@@ -548,7 +568,7 @@ def _optimizer_update_32bit(
 
     elif optimizer_id == 2:  # ADAGRAD
         s1_vals = state1 + g_vals * g_vals
-        update_val = lr * g_vals / (torch.sqrt(s1_vals) + eps)
+        update_val = update_scale * lr * g_vals / (torch.sqrt(s1_vals) + eps)
         p_vals = p_vals - update_val
 
         state1.copy_(s1_vals)
@@ -585,15 +605,14 @@ def _(
 
     optimizer_id = name2optimizer_id[optimizer_name]
 
-    if optimizer_name == "lion":
-        _optimizer_update_32bit(
+    if max_unorm > 0.0:
+        unorm_vec.zero_()
+        _optimizer_precondition_32bit(
             g,
             p,
             state1,
             state2,
             unorm_vec,
-            max_unorm,
-            param_norm,
             beta1,
             beta2,
             beta3,
@@ -606,34 +625,22 @@ def _(
             optimizer_id,
         )
 
-        if max_unorm > 0.0:
-            unorm_vec.zero_()
-            _optimizer_precondition_32bit(
-                g, p, state1, state2, unorm_vec, beta1, beta2, eps, weight_decay, step, lr, gnorm_scale, optimizer_id
-            )
-    else:
-        if max_unorm > 0.0:
-            unorm_vec.zero_()
-            _optimizer_precondition_32bit(
-                g, p, state1, state2, unorm_vec, beta1, beta2, eps, weight_decay, step, lr, gnorm_scale, optimizer_id
-            )
-
-        _optimizer_update_32bit(
-            g,
-            p,
-            state1,
-            state2,
-            unorm_vec,
-            max_unorm,
-            param_norm,
-            beta1,
-            beta2,
-            beta3,
-            alpha,
-            eps,
-            weight_decay,
-            step,
-            lr,
-            gnorm_scale,
-            optimizer_id,
-        )
+    _optimizer_update_32bit(
+        g,
+        p,
+        state1,
+        state2,
+        unorm_vec,
+        max_unorm,
+        param_norm,
+        beta1,
+        beta2,
+        beta3,
+        alpha,
+        eps,
+        weight_decay,
+        step,
+        lr,
+        gnorm_scale,
+        optimizer_id,
+    )
