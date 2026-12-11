@@ -19,7 +19,7 @@ def _warn_int8_cast_once(dtype: torch.dtype):
 
 
 # The inverse transformation for the colTuring and colAmpere format were contributed by Alex Borzunov:
-# https://github.com/bigscience-workshop/petals/blob/main/src/petals/utils/linear8bitlt_patch.py
+# https://github.com/bigscience-workshop/petals/blob/74d8cda8c4a55c73c61624ffe7bfdb5c79911891/src/petals/utils/linear8bitlt_patch.py
 
 
 """
