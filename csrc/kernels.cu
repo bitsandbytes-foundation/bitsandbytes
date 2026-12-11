@@ -718,8 +718,9 @@ __launch_bounds__(TH, 1) __global__ void kOptimizer32bit2State(
 
 template <typename T, int OPTIMIZER, int BLOCK_SIZE, int NUM_VALS>
 __launch_bounds__(BLOCK_SIZE / NUM_VALS, 1) __global__ void kPreconditionOptimizer32bit1State(
-    T* g, T* p, float* state1, float* unorm, const float beta1, const float beta2, const float eps,
-    const float weight_decay, const int step, const float lr, const float gnorm_scale, const int n
+    T* g, T* p, float* state1, float* unorm, const float beta1, const float beta2, const float one_minus_beta1,
+    const float one_minus_beta2, const float eps, const float weight_decay, const int step, const float lr,
+    const float gnorm_scale, const int n
 ) {
 
     const int n_full = (BLOCK_SIZE * (n / BLOCK_SIZE)) + (n % BLOCK_SIZE == 0 ? 0 : BLOCK_SIZE);
@@ -763,7 +764,7 @@ __launch_bounds__(BLOCK_SIZE / NUM_VALS, 1) __global__ void kPreconditionOptimiz
                 s1_vals[j] = s1_vals[j] * s1_vals[j];                     // update norm
                 break;
             case LION:
-                s1_vals[j] = s1_vals[j] * beta2 + ((1.0f - beta2) * (float)g_vals[j]); // state update
+                s1_vals[j] = s1_vals[j] * beta2 + (one_minus_beta2 * (float)g_vals[j]); // state update
                 break;
             case RMSPROP:
                 s1_vals[j] =
@@ -796,8 +797,9 @@ __launch_bounds__(BLOCK_SIZE / NUM_VALS, 1) __global__ void kPreconditionOptimiz
 template <typename T, int OPTIMIZER>
 __launch_bounds__(TH, 1) __global__ void kOptimizer32bit1State(
     T* g, T* p, float* state1, float* unorm, const float max_unorm, const float param_norm, const float beta1,
-    const float beta2, const float eps, const float weight_decay, const int step, const float lr,
-    const float gnorm_scale, const bool skip_zeros, const int n
+    const float beta2, const float one_minus_beta1, const float one_minus_beta2, const float eps,
+    const float weight_decay, const int step, const float lr, const float gnorm_scale, const bool skip_zeros,
+    const int n
 ) {
 
     const int n_full = ((TH * NUM_PER_THREAD) * (n / (TH * NUM_PER_THREAD))) +
@@ -875,8 +877,8 @@ __launch_bounds__(TH, 1) __global__ void kOptimizer32bit1State(
                         p_vals[j] = ((float)p_vals[j]) * (1.0f - lr * weight_decay);
                     p_vals[j] =
                         ((float)p_vals[j]) -
-                        update_scale * (lr * sgn(((float)s1_vals[j]) * beta1 + ((1.0f - beta1) * ((float)g_vals[j]))));
-                    s1_vals[j] = s1_vals[j] * beta2 + ((1.0f - beta2) * ((float)g_vals[j]));
+                        update_scale * (lr * sgn(((float)s1_vals[j]) * beta1 + (one_minus_beta1 * ((float)g_vals[j]))));
+                    s1_vals[j] = s1_vals[j] * beta2 + (one_minus_beta2 * ((float)g_vals[j]));
                     break;
                 case RMSPROP:
                     s1_vals[j] = s1_vals[j] * beta1 + ((1.0f - beta1) * ((float)g_vals[j]) * ((float)g_vals[j]));
@@ -1606,8 +1608,9 @@ template __device__ unsigned char dQuantize<1>(float* smem_code, const float ran
 
 #define MAKE_PreconditionOptimizer32bit1State(oname, gtype)                                                            \
     template __global__ void kPreconditionOptimizer32bit1State<gtype, oname, 4096, 8>(                                 \
-        gtype * g, gtype * p, float* state1, float* unorm, const float beta1, const float beta2, const float eps,      \
-        const float weight_decay, const int step, const float lr, const float gnorm_scale, const int n                 \
+        gtype * g, gtype * p, float* state1, float* unorm, const float beta1, const float beta2,                       \
+        const float one_minus_beta1, const float one_minus_beta2, const float eps, const float weight_decay,           \
+        const int step, const float lr, const float gnorm_scale, const int n                                           \
     );
 
 MAKE_PreconditionOptimizer32bit1State(MOMENTUM, half)
@@ -1626,8 +1629,9 @@ MAKE_PreconditionOptimizer32bit1State(ADAGRAD, bnb_bfloat16)
 #define MAKE_Optimizer32bit1State(oname, gtype)                                                                        \
     template __global__ void kOptimizer32bit1State<gtype, oname>(                                                      \
         gtype * g, gtype * p, float* state1, float* unorm, const float max_unorm, const float param_norm,              \
-        const float beta1, const float beta2, const float eps, const float weight_decay, const int step,               \
-        const float lr, const float gnorm_scale, const bool skip_zeros, const int n                                    \
+        const float beta1, const float beta2, const float one_minus_beta1, const float one_minus_beta2,                \
+        const float eps, const float weight_decay, const int step, const float lr, const float gnorm_scale,            \
+        const bool skip_zeros, const int n                                                                             \
     );
 
 MAKE_Optimizer32bit1State(MOMENTUM, half)

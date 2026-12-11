@@ -1153,6 +1153,10 @@ def _optimizer_update_32bit_impl(
             ct.c_float(param_norm),
             ct.c_float(beta1),
             ct.c_float(beta2),
+            # Computed in double so they round to the nearest fp32 value of 1 - beta, like the
+            # PyTorch reference optimizers; 1.0f - (float)beta in the kernel can be off by several ulps.
+            ct.c_float(1.0 - beta1),
+            ct.c_float(1.0 - beta2),
             ct.c_float(beta3),
             ct.c_float(alpha),
             ct.c_float(eps),

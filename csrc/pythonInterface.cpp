@@ -68,12 +68,13 @@ MAKE_ELEMENTWISE_FUNC(_mul, fp32, float, _MUL)
 #define MAKE_FUNC32(fname, oname, gtype, gbits)                                                                        \
     void fname##32bit_grad_##gbits(                                                                                    \
         gtype* g, gtype* p, float* state1, float* state2, float* unorm, float max_unorm, float param_norm,             \
-        const float beta1, const float beta2, const float beta3, const float alpha, const float eps,                   \
-        const float weight_decay, const int step, const float lr, float gnorm_scale, bool skip_zeros, const int n      \
+        const float beta1, const float beta2, const float one_minus_beta1, const float one_minus_beta2,                \
+        const float beta3, const float alpha, const float eps, const float weight_decay, const int step,               \
+        const float lr, float gnorm_scale, bool skip_zeros, const int n                                                \
     ) {                                                                                                                \
         optimizer32bit<gtype, oname>(                                                                                  \
-            g, p, state1, state2, unorm, max_unorm, param_norm, beta1, beta2, beta3, alpha, eps, weight_decay, step,   \
-            lr, gnorm_scale, skip_zeros, n                                                                             \
+            g, p, state1, state2, unorm, max_unorm, param_norm, beta1, beta2, one_minus_beta1, one_minus_beta2, beta3, \
+            alpha, eps, weight_decay, step, lr, gnorm_scale, skip_zeros, n                                             \
         );                                                                                                             \
     }
 
@@ -477,13 +478,13 @@ MAKE_CDEQUANTIZE_BLOCKWISE_I64(fp32_nf4, float)
 #define MAKE_CFUNC32(name, gtype, gbits)                                                                               \
     void c##name##32bit_grad_##gbits(                                                                                  \
         gtype* g, gtype* p, float* state1, float* state2, float* unorm, float max_unorm, float param_norm,             \
-        const float beta1, const float beta2, const float beta3, const float alpha, const float eps,                   \
-        const float weight_decay, const int step, const float lr, const float gnorm_scale, bool skip_zeros,            \
-        const int n                                                                                                    \
+        const float beta1, const float beta2, const float one_minus_beta1, const float one_minus_beta2,                \
+        const float beta3, const float alpha, const float eps, const float weight_decay, const int step,               \
+        const float lr, const float gnorm_scale, bool skip_zeros, const int n                                          \
     ) {                                                                                                                \
         name##32bit_grad_##gbits(                                                                                      \
-            g, p, state1, state2, unorm, max_unorm, param_norm, beta1, beta2, beta3, alpha, eps, weight_decay, step,   \
-            lr, gnorm_scale, skip_zeros, n                                                                             \
+            g, p, state1, state2, unorm, max_unorm, param_norm, beta1, beta2, one_minus_beta1, one_minus_beta2, beta3, \
+            alpha, eps, weight_decay, step, lr, gnorm_scale, skip_zeros, n                                             \
         );                                                                                                             \
     }
 
