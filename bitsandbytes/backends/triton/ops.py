@@ -9,10 +9,17 @@ device_type = torch.accelerator.current_accelerator().type
 torch_accelerator_module = getattr(torch, device_type, torch.cuda)
 
 
+def _as_uint8_bytes(A: torch.Tensor) -> torch.Tensor:
+    A = A.contiguous()
+    if A.dtype != torch.uint8:
+        A = A.view(-1).view(torch.uint8).unsqueeze(1)
+    return A
+
+
 def quantize_blockwise(A: torch.Tensor, code: torch.Tensor, blocksize: int) -> tuple[torch.Tensor, torch.Tensor]:
     # torch._check(A.dtype == torch.float32, lambda: f"A must be float32 on xpu, got {A.dtype}")
     with torch_accelerator_module.device(A.device):
-        out, absmax = kernels_8bit_quant.quantize_blockwise_triton(A.contiguous(), code, blocksize)
+        out, absmax = kernels_8bit_quant.quantize_blockwise_triton(A.contiguous(), code.contiguous(), blocksize)
         return out, absmax.float()
 
 
@@ -25,8 +32,8 @@ def dequantize_blockwise(
     with torch_accelerator_module.device(A.device):
         out = kernels_8bit_quant.dequant_8bit_blockwise(
             A.contiguous(),
-            absmax,
-            code,
+            absmax.contiguous(),
+            code.contiguous(),
             blocksize,
             dtype=dtype,
         )
@@ -50,15 +57,18 @@ def dequantize_blockwise_inplace(
     if out.dtype != dtype:
         raise ValueError(f"Expected out.dtype == {dtype}, got {out.dtype}")
 
+    out_buf = out if out.is_contiguous() else torch.empty(out.shape, dtype=out.dtype, device=out.device)
     with torch_accelerator_module.device(A.device):
         kernels_8bit_quant.dequant_8bit_blockwise(
-            A,
-            absmax,
-            code,
+            A.contiguous(),
+            absmax.contiguous(),
+            code.contiguous(),
             blocksize,
             dtype=dtype,
-            out=out,
+            out=out_buf,
         )
+    if out_buf is not out:
+        out.copy_(out_buf)
 
 
 def quantize_4bit(
@@ -107,17 +117,11 @@ def dequantize_4bit(
     # torch._check(quant_type == "nf4", lambda: f"quant_type must be nf4 on XPU, got {quant_type}")
     if dtype not in (torch.bfloat16, torch.float16, torch.float32):
         raise ValueError(f"Blockwise 4bit dequantization only supports 16/32-bit floats, but got {dtype}")
-    # torch._check(
-    #     A.dtype == torch.uint8,
-    #     lambda: f"Blockwise 4bit dequantization on XPU only supports uint8 storage, got {A.dtype}",
-    # )
-    # Check if this is fine and fast
-    if A.dtype != torch.uint8:
-        A = A.squeeze().view(torch.uint8).unsqueeze(1)
+    A = _as_uint8_bytes(A)
 
     out = torch.empty(shape, dtype=dtype, device=A.device)
     with torch_accelerator_module.device(A.device):
-        kernels_4bit.dequantize_4bit_impl(A, absmax, blocksize, quant_type, dtype, out=out)
+        kernels_4bit.dequantize_4bit_impl(A, absmax.contiguous(), blocksize, quant_type, dtype, out=out)
 
     return out
 
@@ -131,12 +135,21 @@ def dequantize_4bit_inplace(
     dtype: torch.dtype,
     out: torch.Tensor,
 ) -> None:
+    if dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise ValueError(f"Blockwise 4bit dequantization only supports 16/32-bit floats, but got {dtype}")
     if out.shape != tuple(shape):
         raise ValueError(f"Expected out.shape == {shape}, got {out.shape}")
+    if out.device != A.device:
+        raise ValueError(f"Expected out.device == {A.device}, got {out.device}")
     if out.dtype != dtype:
         raise ValueError(f"Expected out.dtype == {dtype}, got {out.dtype}")
+
+    A = _as_uint8_bytes(A)
+    out_buf = out if out.is_contiguous() else torch.empty(out.shape, dtype=out.dtype, device=out.device)
     with torch_accelerator_module.device(A.device):
-        kernels_4bit.dequantize_4bit_impl(A, absmax, blocksize, quant_type, dtype, out=out)
+        kernels_4bit.dequantize_4bit_impl(A, absmax.contiguous(), blocksize, quant_type, dtype, out=out_buf)
+    if out_buf is not out:
+        out.copy_(out_buf)
 
 
 def gemv_4bit(
@@ -147,17 +160,16 @@ def gemv_4bit(
     code: torch.Tensor,
     blocksize: int,
 ) -> torch.Tensor:
-    if B.dtype != torch.uint8:
-        B = B.squeeze().view(torch.uint8).unsqueeze(1)
+    B = _as_uint8_bytes(B)
 
     B_dq_triton = torch.empty(shapeB, dtype=A.dtype, device=A.device)
 
     with torch_accelerator_module.device(A.device):
         kernels_4bit.dequantize_4bit_impl_passing_code(
             B,
-            absmax,
+            absmax.contiguous(),
             blocksize,
-            code,
+            code.contiguous(),
             dtype=A.dtype,
             out=B_dq_triton,
         )
