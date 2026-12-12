@@ -886,3 +886,24 @@ def test_adagrad8bit_rejects_non_8_optim_bits():
         bnb.optim.Adagrad8bit(p, optim_bits=32)
     # default (optim_bits=8) still constructs
     bnb.optim.Adagrad8bit(p)
+
+
+@pytest.mark.parametrize("optim_name", ["SGD", "SGD8bit", "SGD32bit", "LARS", "LARS8bit", "LARS32bit"])
+@pytest.mark.parametrize("unused", [{"dampening": 0.5}, {"nesterov": True}], ids=["dampening", "nesterov"])
+def test_sgd_and_lars_reject_unused_args(optim_name, unused):
+    # The momentum update never reads dampening or nesterov.
+    p = [torch.nn.Parameter(torch.randn(8, 8))]
+    optim_cls = getattr(bnb.optim, optim_name)
+    with pytest.raises(NotImplementedError):
+        optim_cls(p, lr=0.01, momentum=0.9, **unused)
+    optim_cls(p, lr=0.01, momentum=0.9)
+
+
+@pytest.mark.parametrize("optim_name", ["RMSprop", "RMSprop8bit", "RMSprop32bit"])
+def test_rmsprop_rejects_momentum(optim_name):
+    # The RMSprop update never reads momentum.
+    p = [torch.nn.Parameter(torch.randn(8, 8))]
+    optim_cls = getattr(bnb.optim, optim_name)
+    with pytest.raises(NotImplementedError):
+        optim_cls(p, momentum=0.9)
+    optim_cls(p)

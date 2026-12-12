@@ -29,11 +29,11 @@ class SGD(Optimizer1State):
             momentum (`float`, defaults to 0):
                 The momentum value speeds up the optimizer by taking bigger steps.
             dampening (`float`, defaults to 0):
-                The dampening value reduces the momentum of the optimizer.
+                Not supported, must be 0.
             weight_decay (`float`, defaults to 0.0):
                 The weight decay value for the optimizer.
             nesterov (`bool`, defaults to `False`):
-                Whether to use Nesterov momentum.
+                Not supported, must be `False`.
             optim_bits (`int`, defaults to 32):
                 The number of bits of the optimizer state.
             args (`object`, defaults to `None`):
@@ -43,6 +43,8 @@ class SGD(Optimizer1State):
         """
         if momentum == 0:
             raise NotImplementedError("SGD without momentum is not supported!")
+        if dampening != 0 or nesterov:
+            raise NotImplementedError("SGD with dampening or Nesterov momentum is not supported!")
         super().__init__(
             "momentum",
             params,
@@ -79,11 +81,11 @@ class SGD8bit(Optimizer1State):
             momentum (`float`, defaults to 0):
                 The momentum value speeds up the optimizer by taking bigger steps.
             dampening (`float`, defaults to 0):
-                The dampening value reduces the momentum of the optimizer.
+                Not supported, must be 0.
             weight_decay (`float`, defaults to 0.0):
                 The weight decay value for the optimizer.
             nesterov (`bool`, defaults to `False`):
-                Whether to use Nesterov momentum.
+                Not supported, must be `False`.
             args (`object`, defaults to `None`):
                 An object with additional arguments.
             min_8bit_size (`int`, defaults to 4096):
@@ -91,6 +93,8 @@ class SGD8bit(Optimizer1State):
         """
         if momentum == 0:
             raise NotImplementedError("SGD without momentum is not supported!")
+        if dampening != 0 or nesterov:
+            raise NotImplementedError("SGD with dampening or Nesterov momentum is not supported!")
         super().__init__(
             "momentum",
             params,
@@ -127,11 +131,11 @@ class SGD32bit(Optimizer1State):
             momentum (`float`, defaults to 0):
                 The momentum value speeds up the optimizer by taking bigger steps.
             dampening (`float`, defaults to 0):
-                The dampening value reduces the momentum of the optimizer.
+                Not supported, must be 0.
             weight_decay (`float`, defaults to 0.0):
                 The weight decay value for the optimizer.
             nesterov (`bool`, defaults to `False`):
-                Whether to use Nesterov momentum.
+                Not supported, must be `False`.
             args (`object`, defaults to `None`):
                 An object with additional arguments.
             min_8bit_size (`int`, defaults to 4096):
@@ -139,6 +143,8 @@ class SGD32bit(Optimizer1State):
         """
         if momentum == 0:
             raise NotImplementedError("SGD without momentum is not supported!")
+        if dampening != 0 or nesterov:
+            raise NotImplementedError("SGD with dampening or Nesterov momentum is not supported!")
         super().__init__(
             "momentum",
             params,
