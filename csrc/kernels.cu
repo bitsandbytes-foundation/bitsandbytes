@@ -1278,11 +1278,17 @@ __launch_bounds__(256, 3) __global__ void kOptimizerStatic8bit1StateBlockwise(
                     p_vals[j] = ((float)p_vals[j]) - ((float)g_vals[j]);
                     break;
                 case RMSPROP:
-                    g_val = g_vals[j];
+                    // Use the same scaled, weight-decayed gradient as the state update above.
+                    g_val = ((float)g_vals[j]) * gnorm_scale;
+                    if (weight_decay > 0.0f)
+                        g_val += ((float)p_vals[j]) * weight_decay;
                     p_vals[j] = ((float)p_vals[j]) - lr * (__fdividef(g_val, sqrtf(s1_vals[j]) + eps));
                     break;
                 case ADAGRAD:
-                    g_val = g_vals[j];
+                    // Use the same scaled, weight-decayed gradient as the state update above.
+                    g_val = ((float)g_vals[j]) * gnorm_scale;
+                    if (weight_decay > 0.0f)
+                        g_val += ((float)p_vals[j]) * weight_decay;
                     p_vals[j] = ((float)p_vals[j]) - lr * (__fdividef(g_val, sqrtf(s1_vals[j]) + eps));
                     break;
                 }

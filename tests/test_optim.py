@@ -365,6 +365,51 @@ def test_optimizer8bit_weight_decay(dim1, dim2, optim_name, device):
     torch.testing.assert_close(p, expected, atol=1e-5, rtol=1e-4)
 
 
+# Coupled (L2) weight decay for RMSprop/Adagrad, decoupled weight decay for Lion.
+str2optimizers_weight_decay_8bit_1state = {
+    "rmsprop8bit_blockwise": (
+        lambda pxx, **kw: torch.optim.RMSprop(pxx, alpha=0.9, **kw),
+        lambda pxx, **kw: bnb.optim.RMSprop8bit(pxx, alpha=0.9, min_8bit_size=0, **kw),
+    ),
+    "adagrad8bit_blockwise": (
+        torch.optim.Adagrad,
+        lambda pxx, **kw: bnb.optim.Adagrad8bit(pxx, min_8bit_size=0, **kw),
+    ),
+    "lion8bit_blockwise": (
+        lambda pxx, eps, **kw: Lion(pxx, **kw),
+        lambda pxx, eps, **kw: bnb.optim.Lion8bit(pxx, min_8bit_size=0, **kw),
+    ),
+}
+
+
+@pytest.mark.parametrize("optim_name", list(str2optimizers_weight_decay_8bit_1state), ids=id_formatter("opt"))
+@pytest.mark.parametrize("dim1", [1024], ids=id_formatter("dim1"))
+@pytest.mark.parametrize("dim2", [32, 1024], ids=id_formatter("dim2"))
+@pytest.mark.parametrize("device", get_available_devices(), ids=id_formatter("device"))
+def test_optimizer8bit_1state_weight_decay(dim1, dim2, optim_name, device):
+    # A single step from a fresh optimizer has an exact state, so the 8-bit update must
+    # match the reference, including how weight decay enters the update.
+    if device == "mps":
+        pytest.skip("8-bit optimizers are not implemented for MPS")
+
+    lr, weight_decay, eps = 0.01, 0.1, 1e-8
+
+    p1 = torch.randn(dim1, dim2, device=device) * 0.1
+    p2 = p1.clone()
+    g = torch.randn(dim1, dim2, device=device) * 0.01
+
+    ref_cls, bnb_cls = str2optimizers_weight_decay_8bit_1state[optim_name]
+    torch_optimizer = ref_cls([p1], lr=lr, weight_decay=weight_decay, eps=eps)
+    bnb_optimizer = bnb_cls([p2], lr=lr, weight_decay=weight_decay, eps=eps)
+
+    p1.grad = g.clone()
+    p2.grad = g.clone()
+    torch_optimizer.step()
+    bnb_optimizer.step()
+
+    torch.testing.assert_close(p2, p1, atol=1e-5, rtol=1e-4)
+
+
 skip_zeros_optimizers = {
     "adam": lambda pxx: bnb.optim.Adam(pxx, lr=0.01, weight_decay=0.1),
     "adam8bit_blockwise": lambda pxx: bnb.optim.Adam8bit(pxx, lr=0.01, weight_decay=0.1, min_8bit_size=0),
