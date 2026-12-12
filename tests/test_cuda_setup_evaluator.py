@@ -137,3 +137,32 @@ def test_override_invalid_format(monkeypatch, cuda120_spec):
     with patch("torch.version.hip", None):
         with pytest.raises(RuntimeError, match="digits only"):
             get_cuda_bnb_library_path(cuda120_spec)
+
+
+@pytest.mark.parametrize("distinct", [False, True])
+def test_runtime_diagnostics_counts_unique_paths(tmp_path, monkeypatch, capsys, distinct):
+    from bitsandbytes.diagnostics import cuda
+
+    name = "libamdhip64.so" if cuda.HIP_ENVIRONMENT else "libcudart.so"
+    first = tmp_path / name
+    first.touch()
+    other = tmp_path / "other"
+    other.mkdir()
+    second = other / name
+    if distinct:
+        second.touch()
+    monkeypatch.setattr(
+        cuda,
+        "get_potentially_lib_path_containing_env_vars",
+        lambda: {"LD_LIBRARY_PATH": str(tmp_path), "EXTRA": str(tmp_path), "OTHER": str(other)},
+    )
+
+    cuda.print_runtime_diagnostics()
+
+    output = capsys.readouterr().out
+    if distinct:
+        assert "Found duplicate" in output
+        assert output.count(str(first)) == 1
+        assert output.count(str(second)) == 1
+    else:
+        assert "Found duplicate" not in output

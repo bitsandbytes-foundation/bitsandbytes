@@ -175,7 +175,7 @@ def print_runtime_diagnostics() -> None:
     override_var = "BNB_ROCM_VERSION" if HIP_ENVIRONMENT else "BNB_CUDA_VERSION"
     override_example = "72" if HIP_ENVIRONMENT else "122"
 
-    cudart_paths = list(find_cudart_libraries())
+    cudart_paths = list(dict.fromkeys(find_cudart_libraries()))
     if not cudart_paths:
         print(f"{backend} SETUP: WARNING! {backend} runtime files not found in any environmental path.")
     elif len(cudart_paths) > 1:
