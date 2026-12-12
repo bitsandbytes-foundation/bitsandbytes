@@ -30,7 +30,7 @@ def outlier_hook(module, input):
             # (2) magnitude > 6 test
             merged = input[0].view(-1, input[0].shape[-1])
             # (1) zscore test of std of hidden dimension
-            outlier_idx = find_outlier_dims(merged, reduction_dim=1, zscore=3)
+            outlier_idx = find_outlier_dims(merged, reduction_dim=0, zscore=3)
             # (2) magnitude > 6 test
             dims = (torch.abs(input[0]) > 6).sum(dim=list(range(len(input[0].shape) - 1)))
             outlier_idx2 = torch.where(dims > 0)[0]
