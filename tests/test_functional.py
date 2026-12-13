@@ -707,6 +707,18 @@ class TestQuantize4BitFunctional:
             assert err.item() < 0.11
             assert relerr.item() < 0.28
 
+    @pytest.mark.parametrize("quant_type", ["fp4", "nf4"])
+    def test_from_dict_preserves_packed_checkpoint(self, quant_type):
+        _, state = F.quantize_4bit(torch.randn(64, 64), quant_type=quant_type)
+        packed = state.as_dict(packed=True)
+        original = packed.copy()
+
+        restored = F.QuantState.from_dict(packed, device=torch.device("cpu"))
+
+        assert restored == state
+        assert packed.keys() == original.keys()
+        assert all(packed[key] is tensor for key, tensor in original.items())
+
     @pytest.mark.parametrize("device", get_available_devices())
     @pytest.mark.parametrize("quant_type", ["fp4", "nf4"])
     @pytest.mark.parametrize("default_dtype", [torch.float16, torch.bfloat16], ids=describe_dtype)
