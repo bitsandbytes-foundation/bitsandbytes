@@ -513,6 +513,7 @@ class QuantState:
 
         # unpacking minor and non-tensor quant state items if necessary
         if len(qs_key) == 1:
+            qs_dict = qs_dict.copy()  # Keep the caller's tensor-only checkpoint intact.
             first_qs_key = qs_key[0]
             qs_dict.update(unpack_tensor_to_dict(qs_dict.pop(first_qs_key)))
 
