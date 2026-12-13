@@ -109,6 +109,15 @@ class Timer:
 
 
 class Test8BitBlockwiseQuantizeFunctional:
+    @pytest.mark.parametrize("bits", range(2, 9), ids=id_formatter("bits"))
+    def test_unsigned_linear_map(self, bits):
+        code = F.create_linear_map(signed=False, total_bits=bits)
+
+        # Blockwise quantization uses binary search over the padded codebook.
+        assert code.shape == (256,)
+        assert torch.all(code[:-1] <= code[1:])
+        torch.testing.assert_close(torch.unique_consecutive(code), torch.linspace(0, 1, 2**bits))
+
     @pytest.mark.parametrize("device", get_available_devices())
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16], ids=describe_dtype)
     @pytest.mark.parametrize("nested", TRUE_FALSE, ids=id_formatter("nested"))
