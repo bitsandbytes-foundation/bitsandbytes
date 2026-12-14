@@ -43,7 +43,7 @@ def quantize_fp4_blockwise_kernel(
     absmax_offsets = block_start_idx + tl.arange(0, PAIRED_SPLIT_NUM_BLOCKS)
     tl.store(absmax_ptr + absmax_offsets, absmax, mask=absmax_offsets < absmax_elements)
 
-    A_normalized = A_reshaped / absmax[:, None]
+    A_normalized = tl.where(absmax[:, None] > 0.0, A_reshaped / absmax[:, None], 0.0)
     A_normalized = tl.clamp(A_normalized, -1.0, 1.0)
 
     sign = tl.where(A_normalized < 0, 0b1000, 0b0000)
@@ -112,7 +112,7 @@ def quantize_nf4_blockwise_kernel(
     absmax_offsets = block_start_idx + tl.arange(0, PAIRED_SPLIT_NUM_BLOCKS)
     tl.store(absmax_ptr + absmax_offsets, absmax, mask=absmax_offsets < absmax_elements)
 
-    A_normalized = A_reshaped / absmax[:, None]
+    A_normalized = tl.where(absmax[:, None] > 0.0, A_reshaped / absmax[:, None], 0.0)
     A_normalized = tl.clamp(A_normalized, -1.0, 1.0)
 
     result = tl.where(

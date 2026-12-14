@@ -147,7 +147,7 @@ def quantize_8bit_blockwise_kernel_util(
     # Calculating absmax for each block
     absmax = tl.max(tl.abs(a_reshaped), axis=1)
 
-    a_normalized = a_reshaped / absmax[:, None]
+    a_normalized = tl.where(absmax[:, None] > 0.0, a_reshaped / absmax[:, None], 0.0)
     a_normalized = tl.clamp(a_normalized, -1.0, 1.0)
 
     lower_pivot = tl.zeros((N_PER_TH, BLOCK_SIZE), dtype=tl.int32)
