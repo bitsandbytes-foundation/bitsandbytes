@@ -251,6 +251,36 @@ def test_linear8bit_load_state_dict_raises_runtime_for_tied_weight():
 
 @pytest.mark.parametrize("device", get_available_devices())
 @pytest.mark.parametrize("threshold", [0.0, 6.0], ids=id_formatter("threshold"))
+def test_linear8bitlt_load_state_dict_after_forward(device, threshold):
+    # The first forward moves the row scales from weight.SCB into layer.state. Loading a
+    # quantized checkpoint afterwards (e.g. Trainer's load_best_model_at_end) must still
+    # restore both the int8 weight and the row scales.
+    def make_layer(seed):
+        torch.manual_seed(seed)
+        fp16 = torch.nn.Linear(32, 48).half()
+        layer = Linear8bitLt(32, 48, has_fp16_weights=False, threshold=threshold)
+        layer.load_state_dict(fp16.state_dict())
+        return layer.to(device)
+
+    x = torch.randn(4, 32, dtype=torch.half, device=device)
+
+    source = make_layer(seed=0)
+    expected = source(x)
+    checkpoint = source.state_dict()
+
+    target = make_layer(seed=1)
+    target(x)
+    assert target.weight.SCB is None and target.state.SCB is not None
+
+    target.load_state_dict(checkpoint, strict=True)
+
+    torch.testing.assert_close(target.state.SCB, checkpoint["SCB"])
+    torch.testing.assert_close(target(x), expected, rtol=0, atol=0)
+    torch.testing.assert_close(target.state_dict()["SCB"], checkpoint["SCB"])
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.parametrize("threshold", [0.0, 6.0], ids=id_formatter("threshold"))
 @pytest.mark.parametrize("bias", TRUE_FALSE, ids=id_formatter("bias"))
 @pytest.mark.parametrize("fullgraph", TRUE_FALSE, ids=id_formatter("fullgraph"))
 @pytest.mark.parametrize("mode", ["default", "reduce-overhead"], ids=id_formatter("mode"))
