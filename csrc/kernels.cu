@@ -328,7 +328,7 @@ __global__ void kQuantizeBlockwise(
         local_abs_max = BlockReduce(reduce).Reduce(local_abs_max, BNB_MAX_OP, valid_items);
 
         if (threadIdx.x == 0) {
-            smem_absmax_value[0] = 1.0f / local_abs_max;
+            smem_absmax_value[0] = (local_abs_max > 0.0f) ? (1.0f / local_abs_max) : 0.0f;
             absmax[i / BLOCK_SIZE] = local_abs_max;
         }
         __syncthreads();
@@ -430,7 +430,7 @@ __global__ void kQuantizeBlockwiseSmall(
 
     if (local_tid == 0) {
         if (qb_valid) {
-            smem_absmax_value[qb_id] = 1.0f / local_abs_max;
+            smem_absmax_value[qb_id] = (local_abs_max > 0.0f) ? (1.0f / local_abs_max) : 0.0f;
             absmax[static_cast<int64_t>(blockIdx.x) * NUM_QB + qb_id] = local_abs_max;
         } else {
             smem_absmax_value[qb_id] = 0.0f;
