@@ -12,6 +12,7 @@
 
 #if BNB_HIP
 #include <atomic>
+#include <cstring>
 #include <hip/hip_runtime.h>
 #include <map>
 #include <mutex>
@@ -518,19 +519,82 @@ void int8VectorQuant(
     BNB_CHECK_RETURN(BNB_PEEK_LAST_ERROR());
 }
 
+#if BNB_HIP
+// Whether gcnArchName (e.g. "gfx1030" or "gfx1100:xnack-") is RDNA: gfx10xx, gfx11xx or gfx120x. The name must be
+// "gfx" plus exactly four decimal digits, optionally followed by ":<features>"; anything else (e.g. "gfx90a") is not.
+// gfx125x (CDNA5) is also wave32 but is not RDNA.
+static bool bnb_is_rdna_arch(const char* name) {
+    if (std::strncmp(name, "gfx", 3) != 0)
+        return false;
+    int arch = 0, digits = 0;
+    for (const char* p = name + 3; *p != '\0' && *p != ':'; p++, digits++) {
+        if (*p < '0' || *p > '9' || digits >= 4)
+            return false;
+        arch = arch * 10 + (*p - '0');
+    }
+    return digits == 4 && arch >= 1000 && arch < 1210;
+}
+#endif
+
+// Block size and warp size for kgemm_4bit_inference_naive on the current device. RDNA (wave32) uses 64-thread
+// blocks (two rows per block), which was reported faster on RDNA3.5 (#1842) and is neutral on RDNA2; CDNA and
+// CUDA keep 128. Cached per device (devices 0-15, and only once every query succeeded; otherwise the device is
+// queried again on the next call).
+struct Gemv4bitLaunchConfig {
+    int threads;
+    int warp_size;
+};
+
+static Gemv4bitLaunchConfig gemv_4bit_launch_config() {
+#if BNB_HIP
+    static std::atomic<int> cache[16] = {}; // 0 = unknown, else (threads << 8) | warp_size
+    int dev = -1;
+    if (hipGetDevice(&dev) != hipSuccess)
+        return {128, 64};
+    const bool cacheable = dev >= 0 && dev < 16;
+    if (cacheable) {
+        const int cached = cache[dev].load(std::memory_order_relaxed);
+        if (cached != 0)
+            return {cached >> 8, cached & 0xFF};
+    }
+    int warp_size = 0;
+    const bool warp_ok = hipDeviceGetAttribute(&warp_size, hipDeviceAttributeWarpSize, dev) == hipSuccess &&
+                         (warp_size == 32 || warp_size == 64);
+    if (!warp_ok)
+        warp_size = 64;
+    hipDeviceProp_t prop;
+    const bool prop_ok = hipGetDeviceProperties(&prop, dev) == hipSuccess;
+    const bool rdna = prop_ok && bnb_is_rdna_arch(prop.gcnArchName);
+    const int threads = rdna && warp_size == 32 ? 64 : 128;
+    if (cacheable && warp_ok && prop_ok)
+        cache[dev].store((threads << 8) | warp_size, std::memory_order_relaxed);
+    return {threads, warp_size};
+#else
+    return {128, 32};
+#endif
+}
+
 template <typename T, int BITS>
 void gemm_4bit_inference_naive(
     int m, int n, int k, T* A, unsigned char* B, float* absmax, float* datatype, T* out, int lda, int ldb, int ldc,
     int blocksize, bnb_stream_t stream
 ) {
+    if (m <= 0)
+        return; // nothing to compute, and a zero-block grid is an invalid launch
 
-    int num_blocks = (m + 3) / 4;
+    // One warp per output row.
+    const Gemv4bitLaunchConfig cfg = gemv_4bit_launch_config();
+    const int warps_per_block = cfg.threads / cfg.warp_size;
+    const int num_blocks = (m + warps_per_block - 1) / warps_per_block;
+
 #if BNB_HIP
-    if (bnb_host_warp_size() == 64) {
-        num_blocks = (m + 1) / 2;
+    if (cfg.threads == 64) {
+        kgemm_4bit_inference_naive<T, 64, BITS>
+            <<<num_blocks, 64, 0, stream>>>(m, n, k, A, B, absmax, datatype, out, lda, ldb, ldc, blocksize);
+        BNB_CHECK_RETURN(BNB_PEEK_LAST_ERROR());
+        return;
     }
 #endif
-
     kgemm_4bit_inference_naive<T, 128, BITS>
         <<<num_blocks, 128, 0, stream>>>(m, n, k, A, B, absmax, datatype, out, lda, ldb, ldc, blocksize);
     BNB_CHECK_RETURN(BNB_PEEK_LAST_ERROR());
