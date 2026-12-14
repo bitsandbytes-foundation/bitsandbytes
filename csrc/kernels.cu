@@ -6,6 +6,7 @@
 #include "common.cuh"
 #include "compat_device.cuh"
 #include "kernels.cuh"
+#include <cstdint>
 
 #define HLF_MAX 65504
 #define TH 1024
@@ -1441,120 +1442,172 @@ __global__ void kdequant_mm_int32_fp16(
 
 #define num_values_4bit 32
 
+// Chunks of 32 values each lane loads per iteration of the kgemm_4bit_inference_naive fast path. Two keep more bytes
+// in flight, which is faster on RDNA (gfx10/gfx11/gfx120x) at no occupancy cost there. CDNA (wave64, and wave32
+// gfx125x) and CUDA keep one: on gfx90a/gfx942 two chunks would raise register use enough to lower occupancy.
+// The RDNA list is IS_RDNA from common.cuh plus RDNA1 and the generic targets, spelled out with defined() because
+// using IS_RDNA in #if triggers -Wexpansion-to-defined.
+#if defined(__gfx1010__) || defined(__gfx1011__) || defined(__gfx1012__) || defined(__gfx1030__) ||                    \
+    defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1033__) || defined(__gfx1034__) ||                    \
+    defined(__gfx1035__) || defined(__gfx1036__) || defined(__gfx1100__) || defined(__gfx1101__) ||                    \
+    defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) ||                    \
+    defined(__gfx1152__) || defined(__gfx1153__) || defined(__gfx1200__) || defined(__gfx1201__) ||                    \
+    defined(__gfx10_1_generic__) || defined(__gfx10_3_generic__) || defined(__gfx11_generic__) ||                      \
+    defined(__gfx12_generic__)
+#define GEMV_4BIT_CHUNKS_PER_ITER 2
+#else
+#define GEMV_4BIT_CHUNKS_PER_ITER 1
+#endif
+
+__device__ __forceinline__ bool is_aligned_16(const void* p) { return (reinterpret_cast<std::uintptr_t>(p) & 15) == 0; }
+
+// Dot product of a 32-value chunk of A with 32 packed 4-bit codes (high nibble first), not yet scaled by absmax.
+// With VEC_A the chunk of A was already loaded into a_vecs as A_VECS 16-byte vectors (4 for 16-bit T, 8 for float);
+// otherwise it is read from A + k0 one value at a time and a_vecs is unused.
+template <typename T, bool VEC_A, int A_VECS>
+__device__ __forceinline__ float gemv_4bit_dot_chunk(
+    const T* __restrict__ A, const int k0, const int4 (&a_vecs)[A_VECS], const int4& packed_B, const float* quant_map
+) {
+    constexpr int A_PER_VEC = 16 / sizeof(T);
+    static_assert(A_VECS * A_PER_VEC == num_values_4bit, "A_VECS must cover a 32-value chunk");
+    const unsigned char* b = reinterpret_cast<const unsigned char*>(&packed_B);
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f}; // independent FMA chains
+
+#pragma unroll
+    for (int v = 0; v < A_VECS; v++) {
+        float a[A_PER_VEC];
+        if constexpr (VEC_A) {
+            const T* a_vals = reinterpret_cast<const T*>(&a_vecs[v]);
+#pragma unroll
+            for (int i = 0; i < A_PER_VEC; i++)
+                a[i] = static_cast<float>(a_vals[i]);
+        } else {
+#pragma unroll
+            for (int i = 0; i < A_PER_VEC; i++)
+                a[i] = static_cast<float>(A[k0 + v * A_PER_VEC + i]);
+        }
+#pragma unroll
+        for (int i = 0; i < A_PER_VEC; i += 2) {
+            const int e = v * A_PER_VEC + i; // element index within the chunk (even)
+            const unsigned char byte = b[e / 2];
+            acc[e % 4] = fmaf(a[i], quant_map[byte >> 4], acc[e % 4]);
+            acc[(e + 1) % 4] = fmaf(a[i + 1], quant_map[byte & 0x0F], acc[(e + 1) % 4]);
+        }
+    }
+    return (acc[0] + acc[1]) + (acc[2] + acc[3]);
+}
+
+// Fast path of kgemm_4bit_inference_naive for one row of B: K % 32 == 0, the row's packed bytes are 16-byte
+// aligned, and (blocksize being a power of 2 >= 32) each 32-value chunk lies within a single absmax block, so
+// absmax is applied once per chunk. VEC_A (A is 16-byte aligned) is a template parameter, so the caller selects the
+// A load once per row rather than once per chunk.
+// Each iteration issues all its loads (B, absmax and, with VEC_A, the 16-byte vectors of A) before any dequant/FMA,
+// so they are in flight together. A chunk past the end of the row re-reads the first one and its result is
+// discarded, which keeps the loads unconditional.
+template <typename T, int STRIDE, bool VEC_A>
+__device__ __forceinline__ float gemv_4bit_fast_row(
+    const int K, const int warp_lane, const T* __restrict__ A, const int4* __restrict__ B_row,
+    const float* __restrict__ absmax, const int64_t row_elem, const int absmax_shift, const float* quant_map
+) {
+    constexpr int A_VECS = num_values_4bit * sizeof(T) / 16;
+    float local_C = 0.0f;
+    for (int inner_idx = warp_lane * num_values_4bit; inner_idx < K; inner_idx += GEMV_4BIT_CHUNKS_PER_ITER * STRIDE) {
+        int chunk_idx[GEMV_4BIT_CHUNKS_PER_ITER];
+        int4 chunk_B[GEMV_4BIT_CHUNKS_PER_ITER];
+        float chunk_absmax[GEMV_4BIT_CHUNKS_PER_ITER];
+        int4 chunk_A[GEMV_4BIT_CHUNKS_PER_ITER][A_VECS]; // only used with VEC_A
+#pragma unroll
+        for (int c = 0; c < GEMV_4BIT_CHUNKS_PER_ITER; c++) {
+            const int idx = inner_idx + c * STRIDE;
+            chunk_idx[c] = idx < K ? idx : inner_idx;
+            chunk_B[c] = B_row[chunk_idx[c] / num_values_4bit];
+            chunk_absmax[c] = __ldg(&absmax[(row_elem + chunk_idx[c]) >> absmax_shift]);
+            if constexpr (VEC_A) {
+#pragma unroll
+                for (int v = 0; v < A_VECS; v++)
+                    chunk_A[c][v] = reinterpret_cast<const int4*>(A + chunk_idx[c])[v];
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < GEMV_4BIT_CHUNKS_PER_ITER; c++) {
+            const float dot = gemv_4bit_dot_chunk<T, VEC_A>(A, chunk_idx[c], chunk_A[c], chunk_B[c], quant_map);
+            const float acc = fmaf(dot, chunk_absmax[c], local_C);
+            local_C = (inner_idx + c * STRIDE < K) ? acc : local_C;
+        }
+    }
+    return local_C;
+}
+
 template <typename T, int THREADS, int BITS>
 __global__ void kgemm_4bit_inference_naive(
     int M, int N, int K, T* __restrict__ const A, unsigned char* B, float* absmax, const float* datatype, T* out,
     int lda, int ldb, int ldc, int blocksize
 ) {
+    static_assert(BITS == 8 * sizeof(T), "BITS must match the element size of T");
+    static_assert(THREADS % BNB_WARP_SIZE == 0, "THREADS must be a multiple of the warp size");
 
-    // per threadblock:
-    // load step-by-step in chunks of [warp_size,warps]: 1xwarp_size * [warp_size,warps] -> [1,warps]
-    // THREADS/BNB_WARP_SIZE warps -> that many loads per iter
-    // 1xwarp_size * warp_size x warps -> 1 x warps outputs per thread block
+    // One warp computes one output row: out[row_B] = dot(A[0, :K], dequant(B[row_B, :K])).
+    // B holds the N * K 4-bit codes as one flat packed stream (high nibble first), as written by quantize_4bit, so
+    // element k of row row_B is code number row_B * K + k, and its absmax block is (row_B * K + k) / blocksize.
+    // Each lane handles chunks of 32 values (16 packed bytes = one 16-byte load of B).
+    constexpr int WARPS = THREADS / BNB_WARP_SIZE;
+    constexpr int stride = BNB_WARP_SIZE * num_values_4bit;
+
     typedef bnb_cub::WarpReduce<float> WarpReduce;
-    __shared__ typename WarpReduce::TempStorage temp_storage[THREADS / BNB_WARP_SIZE];
+    __shared__ typename WarpReduce::TempStorage temp_storage[WARPS];
+    __shared__ float quant_map[16];
 
     const int warp_idx = threadIdx.x / BNB_WARP_SIZE;
     const int warp_lane = threadIdx.x % BNB_WARP_SIZE;
-    const int row_B = (THREADS / BNB_WARP_SIZE) * blockIdx.x + warp_idx;
-    const int offset_B = ldb * row_B;
-    const int num_values_8bit = num_values_4bit / 2;
-    float local_C = 0.0f;
+    const int row_B = WARPS * blockIdx.x + warp_idx;
 
-    unsigned char local_B_4bit[num_values_8bit];
-    T local_B[num_values_4bit / 4];
-    T local_A[num_values_4bit / 4];
-    __shared__ T quant_map[16];
-    T local_absmax = T(0.0f);
-
+    // Dequantize and accumulate in float: avoids emulated half/bf16 multiplies (e.g. bf16 on RDNA2) and
+    // per-element rounding of the dequantized weights.
     if (threadIdx.x < 16)
-        quant_map[threadIdx.x] = T(__ldg(&datatype[threadIdx.x]));
-    // for(int i = threadIdx.x; i < 16; i++)
-    // quant_map[i] = T(__ldg(&datatype[i]));
+        quant_map[threadIdx.x] = __ldg(&datatype[threadIdx.x]);
     __syncthreads();
 
-    // A: [1, K]
-    // B: [N, K]
-    for (int inner_idx = warp_lane * num_values_4bit; inner_idx < K; inner_idx += BNB_WARP_SIZE * num_values_4bit) {
-        const int inner_idx_halved = inner_idx / 2;
+    // Warps past the last row are done (whole warps exit together, after the only block barrier).
+    // This also keeps them from reading absmax out of bounds.
+    if (row_B >= M)
+        return;
 
-        // Since blocksize will always be a power-of-2, we avoid more expensive
-        // division by the blocksize and instead use a shift operation.
-        // This is equivalent to (i+threadId.x*NUM_PER_TH)/blocksize.
-        const int absidx = ((2 * offset_B) + inner_idx) >> (31 - __clz(blocksize));
+    const int64_t row_elem = static_cast<int64_t>(row_B) * K; // index of this row's first code (64-bit: N * K >= 2^31)
+    const int absmax_shift = 31 - __clz(blocksize);           // blocksize is a power of 2
+    float local_C = 0.0f;
 
-        local_absmax = __ldg(&(absmax[absidx]));
-
-        if (row_B < M) {
-            if ((inner_idx_halved + num_values_8bit) < (K / 2)) {
-                // this is the most important for performance considerations
-                reinterpret_cast<int4(&)[num_values_8bit]>(local_B_4bit)[0] =
-                    reinterpret_cast<int4*>(B)[(offset_B + (inner_idx_halved)) / (num_values_8bit)];
-            } else {
+    if (K % num_values_4bit == 0 && ldb == K / 2 && blocksize >= num_values_4bit && is_aligned_16(B)) {
+        // Rows are a multiple of 16 bytes long, so every row of an aligned B is 16-byte aligned.
+        const int4* B_row = reinterpret_cast<const int4*>(B + (row_elem >> 1));
+        local_C =
+            is_aligned_16(A)
+                ? gemv_4bit_fast_row<T, stride, true>(K, warp_lane, A, B_row, absmax, row_elem, absmax_shift, quant_map)
+                : gemv_4bit_fast_row<T, stride, false>(
+                      K, warp_lane, A, B_row, absmax, row_elem, absmax_shift, quant_map
+                  );
+    } else {
+        // General path: flat code indexing (elem = row_B * K + k) handles K % 32 != 0, odd K (rows start mid-byte),
+        // chunks that straddle absmax blocks, and a B that is not 16-byte aligned, without out-of-bounds reads.
+        for (int inner_idx = warp_lane * num_values_4bit; inner_idx < K; inner_idx += stride) {
+            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-                for (int j = 0; j < (num_values_8bit); j++)
-                    if ((inner_idx_halved) + j < (K / 2))
-                        local_B_4bit[j] = B[offset_B + inner_idx_halved + j];
-                    else
-                        local_B_4bit[j] = 0b01110111;
-            }
-        } else {
-#pragma unroll
-            for (int j = 0; j < (num_values_8bit); j++)
-                local_B_4bit[j] = 0b01110111;
-        }
-
-        for (int i = 0; i < 4; i++) {
-#pragma unroll
-            for (int k = 0; k < num_values_8bit / 4; k++) {
-#if BNB_BF16_AVAILABLE
-                local_B[k * 2] = quant_map[local_B_4bit[(i * num_values_8bit / 4) + k] >> 4] * local_absmax;
-                local_B[k * 2 + 1] = quant_map[local_B_4bit[(i * num_values_8bit / 4) + k] & 0x0F] * local_absmax;
-#else
-                // bf16 multipliation not supported
-                local_B[k * 2] =
-                    T((float)quant_map[local_B_4bit[(i * num_values_8bit / 4) + k] >> 4] * (float)local_absmax);
-                local_B[k * 2 + 1] =
-                    T((float)quant_map[local_B_4bit[(i * num_values_8bit / 4) + k] & 0x0F] * (float)local_absmax);
-#endif
-            }
-
-            if (inner_idx + (num_values_4bit / 4) + (i * num_values_4bit / 4) < K) {
-                // this is also relatively important for performance
-                if (BITS == 16) {
-                    reinterpret_cast<int4(&)[num_values_4bit]>(local_A)[0] =
-                        reinterpret_cast<int4*>(A)[inner_idx / (num_values_4bit / 4) + i];
-                } else {
-                    reinterpret_cast<int4(&)[num_values_4bit]>(local_A)[0] =
-                        reinterpret_cast<int4*>(A)[inner_idx / (num_values_4bit / 8) + (2 * i) + 0];
-                    reinterpret_cast<int4(&)[num_values_4bit]>(local_A)[1] =
-                        reinterpret_cast<int4*>(A)[inner_idx / (num_values_4bit / 8) + (2 * i) + 1];
+            for (int j = 0; j < num_values_4bit; j++) {
+                const int k = inner_idx + j;
+                if (k < K) {
+                    const int64_t elem = row_elem + k;
+                    const unsigned char byte = B[elem >> 1];
+                    const unsigned char code = (elem & 1) ? (byte & 0x0F) : (byte >> 4);
+                    const float amax = __ldg(&absmax[elem >> absmax_shift]);
+                    acc[j % 4] = fmaf(static_cast<float>(A[k]), quant_map[code] * amax, acc[j % 4]);
                 }
-
-            } else
-#pragma unroll
-                for (int k = 0; k < num_values_4bit / 4; k++)
-                    if (inner_idx + (i * num_values_4bit / 4) + k < K)
-                        local_A[k] = A[inner_idx + k + (i * num_values_4bit / 4)];
-                    else
-                        local_A[k] = T(0.0f);
-
-// accumulate in float; small performance hit for Ampere, but lower error for outputs
-#pragma unroll
-            for (int k = 0; k < num_values_4bit / 4; k++) {
-#if BNB_BF16_AVAILABLE
-                local_C += (float)(local_A[k] * local_B[k]);
-#else
-                // bf16 multipliation not supported
-                local_C += ((float)local_A[k] * (float)local_B[k]);
-#endif
             }
+            local_C += (acc[0] + acc[1]) + (acc[2] + acc[3]);
         }
     }
 
     local_C = WarpReduce(temp_storage[warp_idx]).Sum(local_C);
 
-    if (row_B < M && warp_lane == 0)
+    if (warp_lane == 0)
         out[row_B] = T(local_C);
 }
 
@@ -1595,6 +1648,21 @@ template __global__ void kgemm_4bit_inference_naive<float, 128, 32>(
     int M, int N, int K, float* __restrict__ const A, unsigned char* B, float* absmax, const float* datatype,
     float* out, int lda, int ldb, int ldc, int blocksize
 );
+#if BNB_HIP
+// RDNA (wave32) launches 64-thread blocks, see gemm_4bit_inference_naive in ops.cu.
+template __global__ void kgemm_4bit_inference_naive<half, 64, 16>(
+    int M, int N, int K, half* __restrict__ const A, unsigned char* B, float* absmax, const float* datatype, half* out,
+    int lda, int ldb, int ldc, int blocksize
+);
+template __global__ void kgemm_4bit_inference_naive<bnb_bfloat16, 64, 16>(
+    int M, int N, int K, bnb_bfloat16* __restrict__ const A, unsigned char* B, float* absmax, const float* datatype,
+    bnb_bfloat16* out, int lda, int ldb, int ldc, int blocksize
+);
+template __global__ void kgemm_4bit_inference_naive<float, 64, 32>(
+    int M, int N, int K, float* __restrict__ const A, unsigned char* B, float* absmax, const float* datatype,
+    float* out, int lda, int ldb, int ldc, int blocksize
+);
+#endif
 
 template __global__ void kdequant_mm_int32_fp16<4, 512>(
     int* __restrict__ const A, float* __restrict__ const rowStats, float* __restrict__ const colStats, half* out,

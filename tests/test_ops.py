@@ -1,3 +1,4 @@
+import copy
 from math import prod
 
 import pytest
@@ -258,6 +259,98 @@ class Test4bitBlockwiseQuantOps:
         assert out.isreal().all()
 
         opcheck(torch.ops.bitsandbytes.gemv_4bit.default, (A, B_q, B.shape, absmax, code, blocksize))
+
+    @staticmethod
+    def _gemv_4bit_reference(B_q, state):
+        """Weights dequantized in fp32 (not rounded to state.dtype), for checking gemv_4bit against A.float() @ W.t()."""
+        state_fp32 = copy.copy(state)
+        state_fp32.dtype = torch.float32
+        return bitsandbytes.functional.dequantize_4bit(B_q, state_fp32)
+
+    @staticmethod
+    def _assert_gemv_close(out, ref, dtype, msg):
+        tol = {torch.float32: 1e-4, torch.float16: 5e-3, torch.bfloat16: 2e-2}[dtype]
+        assert out.shape == ref.shape, msg
+        assert out.dtype == dtype, msg
+        err = (out.float() - ref).abs().max().item()
+        assert err <= tol * max(1.0, ref.abs().max().item()), f"{msg}: max abs err {err}"
+
+    @pytest.mark.parametrize("device", get_available_devices(no_cpu=True))
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=describe_dtype)
+    @pytest.mark.parametrize("quant_type", ["fp4", "nf4"])
+    @pytest.mark.parametrize("blocksize", [32, 64, 128], ids=id_formatter("blocksize"))
+    def test_gemv_4bit_shapes_cuda(self, device, dtype, quant_type, blocksize):
+        """kgemm_4bit_inference_naive on the shapes its fast and general paths must handle, vs an fp32 reference."""
+        if device != "cuda":
+            pytest.skip("CUDA/ROCm kernel test")
+
+        shapes = [
+            (3, 16),  # K < 32, and N * K < blocksize for blocksize 64/128
+            (2, 33),  # odd K: rows after the first start mid-byte
+            (65, 33),  # odd K and an odd number of packed values
+            (4, 80),  # even K, K % 32 != 0: rows not 16-byte aligned, chunks straddle absmax blocks
+            (65, 200),
+            (1, 64),  # fast path, single row and partial warps
+            (2, 64),
+            (3, 64),
+            (4, 64),
+            (3, 1536),  # fast path, second iteration only partly filled
+            (65, 3072),  # fast path, several iterations
+        ]
+        for N, K in shapes:
+            B = torch.randn(N, K, dtype=dtype, device=device)
+            B_q, state = bitsandbytes.functional.quantize_4bit(B, blocksize=blocksize, quant_type=quant_type)
+            B_dq = self._gemv_4bit_reference(B_q, state)
+            for offset in (0, 1):
+                A = torch.randn(1, K + offset, dtype=dtype, device=device)[:, offset:]
+                if offset == 1:
+                    assert A.data_ptr() % 16 != 0
+                out = bitsandbytes.functional.gemv_4bit(A, B_q.t(), state=state)
+                self._assert_gemv_close(out, A.float() @ B_dq.t(), dtype, f"N={N} K={K} offset={offset}")
+
+    @pytest.mark.parametrize("device", get_available_devices(no_cpu=True))
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=describe_dtype)
+    def test_gemv_4bit_edge_cases_cuda(self, device, dtype):
+        """Nested absmax, a B that is not 16-byte aligned, and N == 0 in kgemm_4bit_inference_naive."""
+        if device != "cuda":
+            pytest.skip("CUDA/ROCm kernel test")
+
+        # Nested quantization of absmax (F.gemv_4bit dequantizes it before the kernel).
+        for N, K in [(65, 80), (65, 1536)]:
+            B = torch.randn(N, K, dtype=dtype, device=device)
+            B_q, state = bitsandbytes.functional.quantize_4bit(
+                B, blocksize=64, compress_statistics=True, quant_type="nf4"
+            )
+            B_dq = self._gemv_4bit_reference(B_q, state)
+            A = torch.randn(1, K, dtype=dtype, device=device)
+            out = bitsandbytes.functional.gemv_4bit(A, B_q.t(), state=state)
+            self._assert_gemv_close(out, A.float() @ B_dq.t(), dtype, f"nested N={N} K={K}")
+
+        # K % 32 == 0 but B is not 16-byte aligned: must take the byte-wise path.
+        for N, K in [(65, 64), (3, 1536)]:
+            B = torch.randn(N, K, dtype=dtype, device=device)
+            B_q, state = bitsandbytes.functional.quantize_4bit(B, blocksize=64, quant_type="nf4")
+            B_dq = self._gemv_4bit_reference(B_q, state)
+            buf = torch.empty(B_q.numel() + 1, dtype=torch.uint8, device=device)
+            buf[1:].copy_(B_q.view(-1))
+            B_unaligned = buf[1:].view(B_q.shape)
+            assert B_unaligned.data_ptr() % 16 != 0
+            A = torch.randn(1, K, dtype=dtype, device=device)
+            out = torch.ops.bitsandbytes.gemv_4bit.default(
+                A, B_unaligned, B.shape, state.absmax, state.code, state.blocksize
+            )
+            self._assert_gemv_close(out, A.float() @ B_dq.t(), dtype, f"unaligned B N={N} K={K}")
+
+        # N == 0 output features: nothing to launch.
+        K = 64
+        B_q, state = bitsandbytes.functional.quantize_4bit(
+            torch.randn(1, K, dtype=dtype, device=device), blocksize=64, quant_type="nf4"
+        )
+        A = torch.randn(1, K, dtype=dtype, device=device)
+        out = torch.ops.bitsandbytes.gemv_4bit.default(A, B_q, (0, K), state.absmax, state.code, state.blocksize)
+        torch.cuda.synchronize()
+        assert out.shape == (1, 0)
+        assert out.dtype == dtype
 
     @pytest.mark.parametrize("device", get_available_devices())
     @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=describe_dtype)
