@@ -274,7 +274,7 @@ class ErrorHandlerMockBNBNativeLibrary(BNBNativeLibrary):
             else (
                 "You have two options:\n"
                 "1. COMPILE FROM SOURCE as mentioned here:\n"
-                "   https://huggingface.co/docs/bitsandbytes/main/en/installation?backend=AMD+ROCm#amd-gpu\n"
+                "   https://huggingface.co/docs/bitsandbytes/main/en/installation#rocm-compile\n"
                 "2. Use BNB_ROCM_VERSION to specify a DIFFERENT ROCm version from the detected one, matching the version the library was built with.\n\n"
             )
         )
