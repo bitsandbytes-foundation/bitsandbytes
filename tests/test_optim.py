@@ -886,3 +886,37 @@ def test_adagrad8bit_rejects_non_8_optim_bits():
         bnb.optim.Adagrad8bit(p, optim_bits=32)
     # default (optim_bits=8) still constructs
     bnb.optim.Adagrad8bit(p)
+
+
+@pytest.mark.parametrize(
+    ("optimizer_cls", "kwargs"),
+    [
+        (bnb.optim.AdamW32bit, {}),
+        (bnb.optim.AdamW8bit, {"min_8bit_size": 0}),
+        (bnb.optim.Lion, {}),
+        (bnb.optim.AdEMAMix, {"t_alpha": 4}),
+    ],
+)
+@pytest.mark.parametrize("noncontiguous", [False, True])
+def test_optimizer_step_preserves_parameter_storage(optimizer_cls, kwargs, noncontiguous):
+    storage = torch.arange(40, dtype=torch.float32).reshape(5, 8) / 40
+    view = storage.T if noncontiguous else storage
+    param = torch.nn.Parameter(view)
+    reference = torch.nn.Parameter(view.detach().clone(memory_format=torch.contiguous_format))
+    optimizer = optimizer_cls([param], **kwargs)
+    reference_optimizer = optimizer_cls([reference], **kwargs)
+    gradients = torch.linspace(0.1, 1.0, param.numel()).reshape(param.shape)
+
+    for scale in (1.0, -0.4):
+        (param * gradients * scale).sum().backward()
+        (reference * gradients * scale).sum().backward()
+        grad = param.grad
+        optimizer.step()
+        reference_optimizer.step()
+
+        assert param.data_ptr() == view.data_ptr()
+        assert param.stride() == view.stride()
+        assert param.grad is grad
+        torch.testing.assert_close(view, reference)
+        optimizer.zero_grad()
+        reference_optimizer.zero_grad()

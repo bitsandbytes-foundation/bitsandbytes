@@ -245,7 +245,7 @@ class Optimizer8bit(torch.optim.Optimizer):
                 for k, v in value.items():
                     if k in self.non_castable_tensor_keys:
                         if move_to_device:
-                            value[k] = v.to(param.device)
+                            value[k] = v.to(device=param.device, memory_format=torch.contiguous_format)
                     else:
                         value[k] = cast(param, v)
 
@@ -386,9 +386,9 @@ class Optimizer8bit(torch.optim.Optimizer):
                     stacklevel=2,
                 )
                 self._paged_fallback_warned = True
-            return torch.zeros_like(p, dtype=dtype, device=p.device)
+            return torch.zeros_like(p, dtype=dtype, device=p.device, memory_format=torch.contiguous_format)
         if not self.is_paged or p.numel() < 1e5:
-            return torch.zeros_like(p, dtype=dtype, device=p.device)
+            return torch.zeros_like(p, dtype=dtype, device=p.device, memory_format=torch.contiguous_format)
         else:
             # > 1 MB
             buff = F.get_paged(*p.shape, dtype=dtype, device=p.device)
@@ -541,11 +541,10 @@ class Optimizer2State(Optimizer8bit):
     @torch.no_grad()
     def update_step(self, group, p, gindex, pindex):
         # avoid update error from non-contiguous memory layout
-        p.data = p.data.contiguous()
-        p.grad = p.grad.contiguous()
+        param = p.contiguous()
 
         state = self.state[p]
-        grad = p.grad
+        grad = p.grad.contiguous()
 
         config = self.get_config(gindex, pindex, group)
 
@@ -556,7 +555,7 @@ class Optimizer2State(Optimizer8bit):
             F.optimizer_update_32bit(
                 self.optimizer_name,
                 grad,
-                p,
+                param,
                 state["state1"],
                 config["betas"][0],
                 config["eps"],
@@ -577,7 +576,7 @@ class Optimizer2State(Optimizer8bit):
             F.optimizer_update_8bit_blockwise(
                 self.optimizer_name,
                 grad,
-                p,
+                param,
                 state["state1"],
                 state["state2"],
                 config["betas"][0],
@@ -595,6 +594,9 @@ class Optimizer2State(Optimizer8bit):
                 gnorm_scale=1.0,
                 skip_zeros=config["skip_zeros"],
             )
+
+        if param is not p:
+            p.copy_(param)
 
 
 class Optimizer1State(Optimizer8bit):
@@ -707,11 +709,10 @@ class Optimizer1State(Optimizer8bit):
     @torch.no_grad()
     def update_step(self, group, p, gindex, pindex):
         # avoid update error from non-contiguous memory layout
-        p.data = p.data.contiguous()
-        p.grad = p.grad.contiguous()
+        param = p.contiguous()
 
         state = self.state[p]
-        grad = p.grad
+        grad = p.grad.contiguous()
 
         config = self.get_config(gindex, pindex, group)
 
@@ -722,7 +723,7 @@ class Optimizer1State(Optimizer8bit):
             F.optimizer_update_32bit(
                 self.optimizer_name,
                 grad,
-                p,
+                param,
                 state["state1"],
                 config["betas"][0],
                 config["eps"],
@@ -743,7 +744,7 @@ class Optimizer1State(Optimizer8bit):
             F.optimizer_update_8bit_blockwise(
                 self.optimizer_name,
                 grad,
-                p,
+                param,
                 state["state1"],
                 None,
                 config["betas"][0],
@@ -761,3 +762,6 @@ class Optimizer1State(Optimizer8bit):
                 gnorm_scale=1.0,
                 skip_zeros=config["skip_zeros"],
             )
+
+        if param is not p:
+            p.copy_(param)
