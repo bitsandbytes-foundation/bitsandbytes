@@ -37,6 +37,13 @@ template <int MT, int NT, int NUM_WARPS_VAL = 8, int MMA_M_VAL = 16, int MMA_N_V
     static constexpr int WARP_MMA_N = WARP_N / MMA_N_VAL;
 };
 
+// A two-element 16-bit epilogue store needs both in-bounds columns and a
+// naturally aligned 32-bit destination. Odd row strides alternate alignment.
+__host__ __device__ constexpr bool mma_can_store_pair(int row, int columns, int first_col) {
+    return row >= 0 && columns > 1 && first_col >= 0 && first_col < columns - 1 &&
+           (((row & 1) & (columns & 1)) == (first_col & 1));
+}
+
 // Two f32 accumulators -> packed uint32 of two T values, via PTX cvt.
 template <typename T> __device__ __forceinline__ uint32_t cvt_f32x2_to_packed(float hi, float lo) {
     static_assert(is_16bit_float_v<T>, "cvt_f32x2_to_packed: T must be __nv_bfloat16 or half");
@@ -97,27 +104,29 @@ __device__ __forceinline__ void mma_store_accum(
             const int n1 = n0 + 1;
 
             // Bias is added in fp32 before the downcast.
-            const float b0 = bias ? static_cast<float>(bias[n0]) : 0.0f;
+            const float b0 = (bias && n0 < N) ? static_cast<float>(bias[n0]) : 0.0f;
             const float b1 = (bias && n1 < N) ? static_cast<float>(bias[n1]) : 0.0f;
 
             if (m0 < M) {
-                if (__builtin_expect(n1 < N, 1)) {
+                if (__builtin_expect(mma_can_store_pair(m0, N, n0), 1)) {
                     const uint32_t c01 = cvt_f32x2_to_packed<T>(accum[wm][wn].x[1] + b1, accum[wm][wn].x[0] + b0);
                     // clang-format off
                     asm volatile("st.global.cs.b32 [%0], %1;" :: "l"(&C[m0 * N + n0]), "r"(c01));
                     // clang-format on
                 } else if (n0 < N) {
                     C[m0 * N + n0] = static_cast<T>(accum[wm][wn].x[0] + b0);
+                    if (n1 < N) C[m0 * N + n1] = static_cast<T>(accum[wm][wn].x[1] + b1);
                 }
             }
             if (m1 < M) {
-                if (__builtin_expect(n1 < N, 1)) {
+                if (__builtin_expect(mma_can_store_pair(m1, N, n0), 1)) {
                     const uint32_t c23 = cvt_f32x2_to_packed<T>(accum[wm][wn].x[3] + b1, accum[wm][wn].x[2] + b0);
                     // clang-format off
                     asm volatile("st.global.cs.b32 [%0], %1;" :: "l"(&C[m1 * N + n0]), "r"(c23));
                     // clang-format on
                 } else if (n0 < N) {
                     C[m1 * N + n0] = static_cast<T>(accum[wm][wn].x[2] + b0);
+                    if (n1 < N) C[m1 * N + n1] = static_cast<T>(accum[wm][wn].x[3] + b1);
                 }
             }
         }
