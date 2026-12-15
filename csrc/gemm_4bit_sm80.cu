@@ -1,7 +1,6 @@
 // sm80+ MMA (mma.sync.aligned.m16n8k16) 4-bit GEMM kernel (bf16 and fp16).
 
 #include <cstdint>
-#include <cstring>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <type_traits>
@@ -52,9 +51,13 @@ __device__ __forceinline__ void mma_m16n8k16(FragC& accum, const uint32_t a[4], 
     }
 }
 
-// Smem stride = K_CHUNK + 8 elements (same for A and B).
-// +8 padding: 16-byte row alignment, limits bank conflicts to 4-way for both
-// K_CHUNK=64 (stride=72, gcd(36,32)=4) and K_CHUNK=128 (stride=136, gcd(68,32)=4).
+// 16-byte-aligned XOR swizzle in T (2B) element coordinates for unpadded stride = K_CHUNK.
+// Eliminates bank conflicts on ldmatrix, uint4 A stores, and vectorized uint4 B stores
+// across both K_CHUNK=64 (col < 64, c6 == 0) and K_CHUNK=128 (c6 == 64 -> XOR 56 = 7 << 3).
+__device__ __forceinline__ int swizzle_col(int row, int col) {
+    const int c6 = col & 64;
+    return col ^ ((row & 7) << 3) ^ (c6 - (c6 >> 3));
+}
 
 // A: m16 x k16 from row-major [m][k] smem. ldmatrix.x4.
 template <typename T>
@@ -63,7 +66,7 @@ __device__ __forceinline__ void
     const int mat_idx = lane / 8;
     const int row_in_mat = lane % 8;
     const int m_row = m_off + row_in_mat + (mat_idx & 1) * 8;
-    const int k_col = k_off + (mat_idx >> 1) * 8;
+    const int k_col = swizzle_col(m_row, k_off + (mat_idx >> 1) * 8);
     const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&smem_a[m_row * stride + k_col]));
     // clang-format off
     asm volatile(
@@ -84,7 +87,9 @@ __device__ __forceinline__ void
         n_row = (lane - 16) % 8;
         k_col = k_off + ((lane - 16) / 8) * 8;
     }
-    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&smem_b[(n_off + n_row) * stride + k_col]));
+    const int row = n_off + n_row;
+    const int k_col_swz = swizzle_col(row, k_col);
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&smem_b[row * stride + k_col_swz]));
     // clang-format off
     asm volatile(
         "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
@@ -96,7 +101,7 @@ __device__ __forceinline__ void
 
 // Smem size per double-buffer in bytes (sizeof(T) == 2 for both bf16 and fp16).
 template <typename T, int MT, int NT, int K_CHUNK = 64> static constexpr int smem_bytes_for() {
-    constexpr int STRIDE = K_CHUNK + 8;
+    constexpr int STRIDE = K_CHUNK;
     return 2 * (MT + NT) * STRIDE * static_cast<int>(sizeof(T));
 }
 
@@ -114,11 +119,11 @@ template <typename T, int MT, int NT, int K_CHUNK = 64> static constexpr int sme
 ///
 /// Double-buffered smem pipeline. Supports optional nested absmax and bias.
 ///
-/// Smem per double-buffer = 2*(MT+NT)*(K_CHUNK+8)*sizeof(T) bytes:
-///   KC=64:  32x 64  27KB   32x128  45KB   64x 64  36KB
-///           64x128  54KB  128x 64  54KB  128x128  72KB
-///   KC=128: 32x 64  51KB   32x128  85KB   32x256 153KB
-///           64x 32  51KB   64x 64  68KB
+/// Smem per double-buffer = 2*(MT+NT)*K_CHUNK*sizeof(T) bytes:
+///   KC=64:  32x 64  24KB   32x128  40KB   64x 64  32KB
+///           64x128  48KB  128x 64  48KB  128x128  64KB
+///   KC=128: 32x 64  48KB   32x128  80KB   32x256 144KB
+///           64x 32  48KB   64x 64  64KB
 ///
 /// @tparam T       Input/output dtype (`__nv_bfloat16` or `half`)
 /// @tparam MT      M tile size (32, 64, or 128)
@@ -177,9 +182,9 @@ __global__ void __launch_bounds__(CTA_SIZE) gemm_4bit_sm80_m16n8k16(
 
     const float absmax_offset_f = absmax_8bit ? __ldg(absmax_offset) : 0.0f;
 
-    // K_CHUNK + 8 padding: 16-byte row alignment, limits bank conflicts to 4-way.
-    constexpr int SMEM_A_STRIDE = K_CHUNK + 8;
-    constexpr int SMEM_B_STRIDE = K_CHUNK + 8;
+    // Unpadded stride with 16B-aligned XOR swizzle (bank-conflict-free).
+    constexpr int SMEM_A_STRIDE = K_CHUNK;
+    constexpr int SMEM_B_STRIDE = K_CHUNK;
 
     using WL = MmaWarpLayout<MT, NT, NUM_WARPS, MMA_M, MMA_N>;
     constexpr int WARPS_M = WL::WARPS_M;
@@ -247,7 +252,7 @@ __global__ void __launch_bounds__(CTA_SIZE) gemm_4bit_sm80_m16n8k16(
         constexpr int vecs_per_thread = MT * vecs_per_row / CTA_SIZE;
 #pragma unroll
         for (int v = 0; v < vecs_per_thread; v++) {
-            const int vec_idx = threadIdx.x * vecs_per_thread + v;
+            const int vec_idx = v * CTA_SIZE + threadIdx.x;
             const int row = vec_idx / vecs_per_row;
             const int col = (vec_idx % vecs_per_row) * 8;
             const int g_row = bm + row;
@@ -261,7 +266,7 @@ __global__ void __launch_bounds__(CTA_SIZE) gemm_4bit_sm80_m16n8k16(
                 );
                 // clang-format on
             }
-            *reinterpret_cast<uint4*>(&sa[row * SMEM_A_STRIDE + col]) = val;
+            *reinterpret_cast<uint4*>(&sa[row * SMEM_A_STRIDE + swizzle_col(row, col)]) = val;
         }
 
         // Pre-fetch nested_idx_b before scale_f computation; the A-tile loads above
@@ -298,19 +303,25 @@ __global__ void __launch_bounds__(CTA_SIZE) gemm_4bit_sm80_m16n8k16(
             }
 
             // fp32 centroid * scale avoids double rounding; hi nibble (>>4) = lower K index.
-            auto dequant_byte = [&](uint8_t byte, int smem_off) {
+            // Pack 4 packed bytes (8 dequantized T elements = 16 B) per uint4 store at swizzled col.
+            auto dequant_byte_u32 = [&](uint8_t byte) -> uint32_t {
                 const float hi = __shfl_sync(0xffffffff, my_lut_f32, byte >> 4);
                 const float lo = __shfl_sync(0xffffffff, my_lut_f32, byte & 0x0f);
                 const auto dq = make_vec2<T>(hi * scale_f, lo * scale_f);
-                *reinterpret_cast<uint32_t*>(&sb[n_local * SMEM_B_STRIDE + smem_off]) =
-                    *reinterpret_cast<const uint32_t*>(&dq);
+                return *reinterpret_cast<const uint32_t*>(&dq);
+            };
+            auto dequant_4bytes_u4 = [&](uint32_t word, int smem_off) {
+                uint4 out;
+                out.x = dequant_byte_u32(static_cast<uint8_t>(word));
+                out.y = dequant_byte_u32(static_cast<uint8_t>(word >> 8));
+                out.z = dequant_byte_u32(static_cast<uint8_t>(word >> 16));
+                out.w = dequant_byte_u32(static_cast<uint8_t>(word >> 24));
+                *reinterpret_cast<uint4*>(&sb[n_local * SMEM_B_STRIDE + swizzle_col(n_local, smem_off)]) = out;
             };
 
             if constexpr (B_BYTES == 64) {
                 // NT=256, KC=128: each thread covers one N-column x K_CHUNK K-elements.
-                // scale_f for the first block is fetched above. The loop refreshes it at
-                // each absmax block boundary using (j*2 & (blocksize-1)) == 0, which is
-                // a single bitmask AND per unrolled step since blocksize is always a power of 2.
+                // blocksize is a power of 2 >= 32 (multiple of 8), so boundaries align with 4-byte words.
                 uint4 p0 = {0, 0, 0, 0}, p1 = {0, 0, 0, 0}, p2 = {0, 0, 0, 0}, p3 = {0, 0, 0, 0};
                 const uint8_t* bptr = &B[n_global * (K / 2) + k_base / 2 + k_byte0];
                 if (n_global < N) {
@@ -328,15 +339,15 @@ __global__ void __launch_bounds__(CTA_SIZE) gemm_4bit_sm80_m16n8k16(
                     );
                     // clang-format on
                 }
-                uint8_t bytes[64];
-                memcpy(bytes, &p0, 16);
-                memcpy(bytes + 16, &p1, 16);
-                memcpy(bytes + 32, &p2, 16);
-                memcpy(bytes + 48, &p3, 16);
+                const uint32_t words[16] = {
+                    p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w,
+                    p2.x, p2.y, p2.z, p2.w, p3.x, p3.y, p3.z, p3.w,
+                };
 #pragma unroll
-                for (int j = 0; j < B_BYTES; j++) {
-                    if (j > 0 && ((j * 2) & (blocksize - 1)) == 0 && n_global < N) {
-                        const int blk_idx = n_global * blocks_per_row + ((k_base + k_elem0 + j * 2) >> blocksize_log2);
+                for (int w = 0; w < 16; w++) {
+                    const int k_off = w * 8;
+                    if (w > 0 && (k_off & (blocksize - 1)) == 0 && n_global < N) {
+                        const int blk_idx = n_global * blocks_per_row + ((k_base + k_elem0 + k_off) >> blocksize_log2);
                         if (absmax_8bit) {
                             scale_f = __ldg(&absmax_code[__ldg(&absmax_8bit[blk_idx])]) * __ldg(&absmax[blk_idx >> 8]) +
                                       absmax_offset_f;
@@ -344,7 +355,7 @@ __global__ void __launch_bounds__(CTA_SIZE) gemm_4bit_sm80_m16n8k16(
                             scale_f = __ldg(&absmax[blk_idx]);
                         }
                     }
-                    dequant_byte(bytes[j], k_elem0 + j * 2);
+                    dequant_4bytes_u4(words[w], k_elem0 + k_off);
                 }
             } else if constexpr (B_BYTES == 32) {
                 // NT=128, KC=128: same block boundary refresh as B_BYTES=64.
@@ -362,13 +373,12 @@ __global__ void __launch_bounds__(CTA_SIZE) gemm_4bit_sm80_m16n8k16(
                     );
                     // clang-format on
                 }
-                uint8_t bytes[32];
-                memcpy(bytes, &p0, 16);
-                memcpy(bytes + 16, &p1, 16);
+                const uint32_t words[8] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
 #pragma unroll
-                for (int j = 0; j < B_BYTES; j++) {
-                    if (j > 0 && ((j * 2) & (blocksize - 1)) == 0 && n_global < N) {
-                        const int blk_idx = n_global * blocks_per_row + ((k_base + k_elem0 + j * 2) >> blocksize_log2);
+                for (int w = 0; w < 8; w++) {
+                    const int k_off = w * 8;
+                    if (w > 0 && (k_off & (blocksize - 1)) == 0 && n_global < N) {
+                        const int blk_idx = n_global * blocks_per_row + ((k_base + k_elem0 + k_off) >> blocksize_log2);
                         if (absmax_8bit) {
                             scale_f = __ldg(&absmax_code[__ldg(&absmax_8bit[blk_idx])]) * __ldg(&absmax[blk_idx >> 8]) +
                                       absmax_offset_f;
@@ -376,7 +386,7 @@ __global__ void __launch_bounds__(CTA_SIZE) gemm_4bit_sm80_m16n8k16(
                             scale_f = __ldg(&absmax[blk_idx]);
                         }
                     }
-                    dequant_byte(bytes[j], k_elem0 + j * 2);
+                    dequant_4bytes_u4(words[w], k_elem0 + k_off);
                 }
             } else if constexpr (B_BYTES == 16) {
                 uint4 packed4 = {0u, 0u, 0u, 0u};
@@ -390,10 +400,10 @@ __global__ void __launch_bounds__(CTA_SIZE) gemm_4bit_sm80_m16n8k16(
                     );
                     // clang-format on
                 }
-                const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&packed4);
-#pragma unroll
-                for (int j = 0; j < 16; j++)
-                    dequant_byte(bytes[j], k_elem0 + j * 2);
+                dequant_4bytes_u4(packed4.x, k_elem0 + 0);
+                dequant_4bytes_u4(packed4.y, k_elem0 + 8);
+                dequant_4bytes_u4(packed4.z, k_elem0 + 16);
+                dequant_4bytes_u4(packed4.w, k_elem0 + 24);
             } else if constexpr (B_BYTES == 8) {
                 uint2 packed2 = {0u, 0u};
                 if (n_global < N) {
@@ -405,10 +415,8 @@ __global__ void __launch_bounds__(CTA_SIZE) gemm_4bit_sm80_m16n8k16(
                     );
                     // clang-format on
                 }
-                const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&packed2);
-#pragma unroll
-                for (int j = 0; j < 8; j++)
-                    dequant_byte(bytes[j], k_elem0 + j * 2);
+                dequant_4bytes_u4(packed2.x, k_elem0 + 0);
+                dequant_4bytes_u4(packed2.y, k_elem0 + 8);
             }
         }
     };
