@@ -426,8 +426,8 @@ int igemmlt(
             checkBlasLtStatus(bnb_blasLtPrefDestroy(pref));
 
             if (returnedAlgoCount == 0) {
-                has_error = 1;
-                fprintf(stderr, "Error: Matmul Algo Heuristic didn't return algorithms\n");
+                // No hipBLASLt algo for this GPU/shape (e.g. gfx10 has no hipBLASLt kernels): take the fp32 fallback.
+                has_error = ERR_NOT_IMPLEMENTED;
             } else {
                 entry = {false, {}};
                 for (int i = 0; i < returnedAlgoCount && !ran; ++i) {
