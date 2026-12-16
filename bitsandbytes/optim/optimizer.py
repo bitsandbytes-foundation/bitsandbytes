@@ -245,7 +245,8 @@ class Optimizer8bit(torch.optim.Optimizer):
                 for k, v in value.items():
                     if k in self.non_castable_tensor_keys:
                         if move_to_device:
-                            value[k] = v.to(device=param.device, memory_format=torch.contiguous_format)
+                            v = v.to(param.device)
+                        value[k] = v.contiguous()
                     else:
                         value[k] = cast(param, v)
 
