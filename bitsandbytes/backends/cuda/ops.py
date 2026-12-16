@@ -129,6 +129,8 @@ def _int8_linear_matmul_impl(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor
         result = torch.matmul(B.float(), A.float().t()).to(torch.int32)
         return out.copy_(result)
 
+    out_buf = out if out.is_contiguous() else torch.empty(out.shape, device=out.device, dtype=out.dtype)
+
     with _cuda_device_of(A):
         ctx = CUBLAS_Context.get_instance().get_context(A.device)
         has_error = lib.cigemmlt_32(
@@ -138,7 +140,7 @@ def _int8_linear_matmul_impl(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor
             k,
             A.data_ptr(),
             B.data_ptr(),
-            out.data_ptr(),
+            out_buf.data_ptr(),
             None,
             lda,
             ldb,
@@ -166,6 +168,9 @@ def _int8_linear_matmul_impl(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor
             raise RuntimeError(
                 f"cublasLt ran into an error!\n\t{shapeA=}, {shapeB=}, {shapeC=}\n\t{(lda, ldb, ldc)=}\n\t{(m, n, k)=}"
             )
+
+    if out_buf is not out:
+        out.copy_(out_buf)
 
     return out
 
@@ -309,6 +314,7 @@ def _get_col_absmax(
 @register_kernel("bitsandbytes::quantize_blockwise", "cuda")
 def _(A: torch.Tensor, code: torch.Tensor, blocksize: int) -> tuple[torch.Tensor, torch.Tensor]:
     A = A.contiguous()
+    code = code.contiguous()
 
     if code.dtype != torch.float32:
         raise ValueError(f"code must be float32, got {code.dtype}")
@@ -344,7 +350,7 @@ def _(A: torch.Tensor, code: torch.Tensor, blocksize: int) -> tuple[torch.Tensor
 
 @register_kernel("bitsandbytes::dequantize_blockwise", "cuda")
 def _(A: torch.Tensor, absmax: torch.Tensor, code: torch.Tensor, blocksize: int, dtype: torch.dtype) -> torch.Tensor:
-    out = torch.empty_like(A, dtype=dtype)
+    out = torch.empty(A.shape, dtype=dtype, device=A.device)
     _dequantize_blockwise_impl(A, absmax, code, blocksize, dtype, out=out)
     return out
 
@@ -369,6 +375,9 @@ def _dequantize_blockwise_impl(
     A: torch.Tensor, absmax: torch.Tensor, code: torch.Tensor, blocksize: int, dtype: torch.dtype, out: torch.Tensor
 ) -> None:
     A = A.contiguous()
+    absmax = absmax.contiguous()
+    code = code.contiguous()
+    out_buf = out if out.is_contiguous() else torch.empty(out.shape, dtype=out.dtype, device=out.device)
 
     if dtype == torch.float32:
         fn = lib.cdequantize_blockwise_fp32
@@ -387,11 +396,14 @@ def _dequantize_blockwise_impl(
             code.data_ptr(),
             A.data_ptr(),
             absmax.data_ptr(),
-            out.data_ptr(),
+            out_buf.data_ptr(),
             blocksize,
             A.numel(),
             _get_raw_stream(A.device.index),
         )
+
+    if out_buf is not out:
+        out.copy_(out_buf)
 
 
 @register_kernel("bitsandbytes::quantize_4bit", "cuda")
@@ -474,6 +486,8 @@ def _dequantize_4bit_impl(
     out: torch.Tensor,
 ) -> None:
     A = A.contiguous()
+    absmax = absmax.contiguous()
+    out_buf = out if out.is_contiguous() else torch.empty(out.shape, dtype=out.dtype, device=out.device)
 
     if dtype == torch.bfloat16:
         if quant_type == "fp4":
@@ -501,11 +515,14 @@ def _dequantize_4bit_impl(
             None,
             A.data_ptr(),
             absmax.data_ptr(),
-            out.data_ptr(),
+            out_buf.data_ptr(),
             blocksize,
             out.numel(),
             _get_raw_stream(A.device.index),
         )
+
+    if out_buf is not out:
+        out.copy_(out_buf)
 
 
 @register_kernel("bitsandbytes::gemv_4bit", "cuda")
@@ -548,6 +565,12 @@ def _gemv_4bit_impl(
     if blocksize not in (32, 64, 128, 256, 512, 1024, 2048, 4096):
         raise ValueError(f"invalid blocksize {blocksize}")
 
+    A = A.contiguous()
+    B = B.contiguous()
+    absmax = absmax.contiguous()
+    code = code.contiguous()
+    out_buf = out if out.is_contiguous() else torch.empty(out.shape, dtype=out.dtype, device=out.device)
+
     # Note: these checks are not strictly necessary, and cost more than they are worth, so they are commented out for now.
     # torch._check(
     #     A.numel() == A.size(-1),
@@ -588,13 +611,16 @@ def _gemv_4bit_impl(
             B.data_ptr(),
             absmax.data_ptr(),
             code.data_ptr(),
-            out.data_ptr(),
+            out_buf.data_ptr(),
             lda,
             ldb,
             ldc,
             blocksize,
             _get_raw_stream(A.device.index),
         )
+
+    if out_buf is not out:
+        out.copy_(out_buf)
 
 
 @functools.cache
@@ -917,6 +943,14 @@ def _gemm_4bit_kernel_impl(
             raise RuntimeError(f"bias dtype ({bias.dtype}) must match A dtype ({A.dtype})")
 
     A = A.contiguous()
+    B = B.contiguous()
+    absmax = absmax.contiguous()
+    if bias is not None:
+        bias = bias.contiguous()
+    if absmax_8bit is not None:
+        absmax_8bit = absmax_8bit.contiguous()
+    if absmax_code is not None:
+        absmax_code = absmax_code.contiguous()
     quant_type_int = 1 if quant_type == "fp4" else 2
     out = torch.empty((*A.shape[:-1], N), dtype=A.dtype, device=A.device)
     stream = _get_raw_stream(A.device.index)
@@ -961,7 +995,7 @@ def _dequant_linear_fallback(
     absmax, dequantize the 4-bit weight via the backend dequant impls (reusing
     preallocated buffers), then F.linear."""
     if absmax_8bit is not None:
-        absmax_dq = torch.empty_like(absmax_8bit, dtype=torch.float32)
+        absmax_dq = torch.empty(absmax_8bit.shape, dtype=torch.float32, device=absmax_8bit.device)
         _dequantize_blockwise_impl(absmax_8bit, absmax, absmax_code, 256, torch.float32, out=absmax_dq)
         absmax = absmax_dq + absmax_offset
     B_dq = torch.empty(shapeB, dtype=A.dtype, device=A.device)

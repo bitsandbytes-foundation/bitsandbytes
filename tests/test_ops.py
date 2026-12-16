@@ -402,6 +402,245 @@ class Test4bitBlockwiseQuantOps:
 class TestNonContiguousInputs:
     """Regression tests for #1342 and #1690: quantization must handle non-contiguous tensors correctly."""
 
+    @pytest.mark.parametrize("bits", [4, 8])
+    def test_cuda_dequantize_strided_out(self, requires_cuda, bits):
+        x = torch.randn(32, 64, device="cuda")
+        if bits == 4:
+            q, state = bitsandbytes.functional.quantize_4bit(x, quant_type="nf4")
+            dequantize = bitsandbytes.functional.dequantize_4bit
+        else:
+            q, state = bitsandbytes.functional.quantize_blockwise(x, blocksize=64)
+            dequantize = bitsandbytes.functional.dequantize_blockwise
+
+        expected = dequantize(q, state)
+        # Only the first half of each row belongs to this projection.
+        buffer = torch.full((32, 128), float("nan"), device="cuda")
+        out = buffer[:, :64]
+        dequantize(q, state, out=out)
+        assert buffer[:, 64:].isnan().all()
+        torch.testing.assert_close(out, expected)
+
+    def test_cuda_dequantize_blockwise_transposed(self, requires_cuda):
+        x = torch.randn(32, 64, device="cuda")
+        q, state = bitsandbytes.functional.quantize_blockwise(x, blocksize=64)
+        q = q.t().contiguous().t()
+        assert not q.is_contiguous()
+        expected = bitsandbytes.functional.dequantize_blockwise(q.contiguous(), state)
+        torch.testing.assert_close(bitsandbytes.functional.dequantize_blockwise(q, state), expected)
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=id_formatter("dtype"))
+    def test_cuda_blockwise_strided_metadata_and_out(self, requires_cuda, dtype):
+        torch.manual_seed(0)
+        x = torch.randn(32, 64, device="cuda", dtype=dtype)
+        code = bitsandbytes.functional.create_dynamic_map().to("cuda", dtype=torch.float32)
+
+        # Strided codebook view with non-zero storage offset.
+        code_buf = torch.full((code.numel() * 2 + 3,), float("nan"), device="cuda", dtype=torch.float32)
+        code_strided = code_buf[3::2]
+        code_strided.copy_(code)
+        assert not code_strided.is_contiguous()
+
+        x_t = x.t().contiguous().t()
+        assert not x_t.is_contiguous()
+        q_ref, absmax_ref = torch.ops.bitsandbytes.quantize_blockwise(x, code, 64)
+        q_nc, absmax_nc = torch.ops.bitsandbytes.quantize_blockwise(x_t, code_strided, 64)
+        torch.testing.assert_close(q_nc, q_ref)
+        torch.testing.assert_close(absmax_nc, absmax_ref)
+        opcheck(torch.ops.bitsandbytes.quantize_blockwise.default, (x_t, code_strided, 64))
+
+        # Strided absmax view + transposed quantized input + transposed and sliced out buffers.
+        absmax_buf = torch.full((absmax_ref.numel() * 2 + 1,), float("nan"), device="cuda", dtype=torch.float32)
+        absmax_strided = absmax_buf[1::2]
+        absmax_strided.copy_(absmax_ref)
+        assert not absmax_strided.is_contiguous()
+
+        q_t = q_ref.t().contiguous().t()
+        assert not q_t.is_contiguous()
+        expected = torch.ops.bitsandbytes.dequantize_blockwise.default(q_ref, absmax_ref, code, 64, dtype)
+        actual = torch.ops.bitsandbytes.dequantize_blockwise.default(q_t, absmax_strided, code_strided, 64, dtype)
+        torch.testing.assert_close(actual, expected)
+        opcheck(
+            torch.ops.bitsandbytes.dequantize_blockwise.default,
+            (q_t, absmax_strided, code_strided, 64, dtype),
+        )
+
+        # Transposed out buffer.
+        out_t_buf = torch.full((64, 32), float("nan"), device="cuda", dtype=dtype)
+        out_t = out_t_buf.t()
+        assert not out_t.is_contiguous()
+        torch.ops.bitsandbytes.dequantize_blockwise.out(q_t, absmax_strided, code_strided, 64, dtype, out=out_t)
+        torch.testing.assert_close(out_t, expected)
+
+        # Row-sliced out buffer must not clobber adjacent columns.
+        out_slice_buf = torch.full((32, 128), float("nan"), device="cuda", dtype=dtype)
+        out_slice = out_slice_buf[:, :64]
+        assert not out_slice.is_contiguous()
+        torch.ops.bitsandbytes.dequantize_blockwise.out(q_t, absmax_strided, code_strided, 64, dtype, out=out_slice)
+        assert out_slice_buf[:, 64:].isnan().all()
+        torch.testing.assert_close(out_slice, expected)
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=id_formatter("dtype"))
+    @pytest.mark.parametrize("quant_type", ["fp4", "nf4"])
+    @pytest.mark.parametrize("storage_dtype", [torch.uint8, torch.bfloat16], ids=id_formatter("storage_dtype"))
+    def test_cuda_dequantize_4bit_strided_args_and_out(self, requires_cuda, dtype, quant_type, storage_dtype):
+        torch.manual_seed(0)
+        x = torch.randn(32, 64, device="cuda", dtype=dtype)
+        q, state = bitsandbytes.functional.quantize_4bit(
+            x, blocksize=64, quant_type=quant_type, quant_storage=storage_dtype
+        )
+        expected = bitsandbytes.functional.dequantize_4bit(q, state)
+
+        # Strided packed tensor and strided absmax.
+        q_buf = torch.zeros((q.shape[0] * 2, 1), device="cuda", dtype=storage_dtype)
+        q_strided = q_buf[::2]
+        q_strided.copy_(q)
+        assert not q_strided.is_contiguous()
+
+        absmax_buf = torch.full((state.absmax.numel() * 2,), float("nan"), device="cuda", dtype=torch.float32)
+        absmax_strided = absmax_buf[::2]
+        absmax_strided.copy_(state.absmax)
+        assert not absmax_strided.is_contiguous()
+
+        actual = torch.ops.bitsandbytes.dequantize_4bit.default(
+            q_strided, absmax_strided, 64, quant_type, x.shape, dtype
+        )
+        torch.testing.assert_close(actual, expected)
+
+        # Transposed out buffer.
+        out_t_buf = torch.full((64, 32), float("nan"), device="cuda", dtype=dtype)
+        out_t = out_t_buf.t()
+        assert not out_t.is_contiguous()
+        torch.ops.bitsandbytes.dequantize_4bit.out(
+            q_strided, absmax_strided, 64, quant_type, x.shape, dtype, out=out_t
+        )
+        torch.testing.assert_close(out_t, expected)
+
+        # Row-sliced out buffer must not clobber adjacent columns.
+        out_slice_buf = torch.full((32, 128), float("nan"), device="cuda", dtype=dtype)
+        out_slice = out_slice_buf[:, :64]
+        assert not out_slice.is_contiguous()
+        torch.ops.bitsandbytes.dequantize_4bit.out(
+            q_strided, absmax_strided, 64, quant_type, x.shape, dtype, out=out_slice
+        )
+        assert out_slice_buf[:, 64:].isnan().all()
+        torch.testing.assert_close(out_slice, expected)
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=id_formatter("dtype"))
+    @pytest.mark.parametrize("quant_type", ["fp4", "nf4"])
+    def test_cuda_gemv_4bit_strided_args_and_out(self, requires_cuda, dtype, quant_type):
+        torch.manual_seed(0)
+        A = torch.randn(1, 1, 64, device="cuda", dtype=dtype)
+        W = torch.randn(32, 64, device="cuda", dtype=dtype)
+        B_q, state = bitsandbytes.functional.quantize_4bit(W, blocksize=64, quant_type=quant_type)
+        code = bitsandbytes.functional.get_4bit_type(quant_type, device="cuda", blocksize=64)
+        expected = torch.ops.bitsandbytes.gemv_4bit.default(A, B_q, W.shape, state.absmax, code, 64)
+
+        A_buf = torch.full((1, 1, 128), float("nan"), device="cuda", dtype=dtype)
+        A_strided = A_buf[:, :, ::2]
+        A_strided.copy_(A)
+
+        B_buf = torch.zeros((B_q.shape[0] * 2, 1), device="cuda", dtype=B_q.dtype)
+        B_strided = B_buf[::2]
+        B_strided.copy_(B_q)
+
+        absmax_buf = torch.full((state.absmax.numel() * 2,), float("nan"), device="cuda", dtype=torch.float32)
+        absmax_strided = absmax_buf[::2]
+        absmax_strided.copy_(state.absmax)
+
+        code_buf = torch.full((code.numel() * 2,), float("nan"), device="cuda", dtype=torch.float32)
+        code_strided = code_buf[::2]
+        code_strided.copy_(code)
+
+        out_buf = torch.full((1, 1, 64), float("nan"), device="cuda", dtype=dtype)
+        out_strided = out_buf[:, :, ::2]
+        assert not out_strided.is_contiguous()
+        torch.ops.bitsandbytes.gemv_4bit.out(
+            A_strided, B_strided, W.shape, absmax_strided, code_strided, 64, out=out_strided
+        )
+        assert out_buf[:, :, 1::2].isnan().all()
+        torch.testing.assert_close(out_strided, expected)
+
+    @pytest.mark.parametrize("quant_type", ["fp4", "nf4"])
+    @pytest.mark.parametrize("compress_statistics", TRUE_FALSE, ids=id_formatter("compress_statistics"))
+    def test_cuda_gemm_4bit_strided_args(self, requires_cuda, quant_type, compress_statistics):
+        torch.manual_seed(0)
+        A = torch.randn(2, 64, device="cuda", dtype=torch.float16)
+        W = torch.randn(32, 64, device="cuda", dtype=torch.float16)
+        bias = torch.randn(32, device="cuda", dtype=torch.float16)
+        B_q, qs = bitsandbytes.functional.quantize_4bit(
+            W, blocksize=64, quant_type=quant_type, compress_statistics=compress_statistics
+        )
+
+        B_buf = torch.zeros((B_q.shape[0] * 2, 1), device="cuda", dtype=B_q.dtype)
+        B_strided = B_buf[::2]
+        B_strided.copy_(B_q)
+
+        bias_buf = torch.full((64,), float("nan"), device="cuda", dtype=torch.float16)
+        bias_strided = bias_buf[::2]
+        bias_strided.copy_(bias)
+
+        if compress_statistics:
+            ref = torch.ops.bitsandbytes.gemm_4bit.default(
+                A,
+                B_q,
+                list(W.shape),
+                qs.state2.absmax,
+                64,
+                quant_type,
+                bias=bias,
+                absmax_8bit=qs.absmax,
+                absmax_code=qs.state2.code,
+                absmax_offset=qs.offset,
+            )
+            absmax2_buf = torch.full((qs.state2.absmax.numel() * 2,), float("nan"), device="cuda", dtype=torch.float32)
+            absmax2_strided = absmax2_buf[::2]
+            absmax2_strided.copy_(qs.state2.absmax)
+
+            absmax8_buf = torch.zeros((qs.absmax.numel() * 2,), device="cuda", dtype=qs.absmax.dtype)
+            absmax8_strided = absmax8_buf[::2]
+            absmax8_strided.copy_(qs.absmax)
+
+            code_buf = torch.full((qs.state2.code.numel() * 2,), float("nan"), device="cuda", dtype=torch.float32)
+            code_strided = code_buf[::2]
+            code_strided.copy_(qs.state2.code)
+
+            actual = torch.ops.bitsandbytes.gemm_4bit.default(
+                A,
+                B_strided,
+                list(W.shape),
+                absmax2_strided,
+                64,
+                quant_type,
+                bias=bias_strided,
+                absmax_8bit=absmax8_strided,
+                absmax_code=code_strided,
+                absmax_offset=qs.offset,
+            )
+        else:
+            ref = torch.ops.bitsandbytes.gemm_4bit.default(A, B_q, list(W.shape), qs.absmax, 64, quant_type, bias=bias)
+            absmax_buf = torch.full((qs.absmax.numel() * 2,), float("nan"), device="cuda", dtype=torch.float32)
+            absmax_strided = absmax_buf[::2]
+            absmax_strided.copy_(qs.absmax)
+
+            actual = torch.ops.bitsandbytes.gemm_4bit.default(
+                A, B_strided, list(W.shape), absmax_strided, 64, quant_type, bias=bias_strided
+            )
+
+        torch.testing.assert_close(actual, ref)
+
+    def test_cuda_int8_linear_matmul_strided_out(self, requires_cuda):
+        torch.manual_seed(0)
+        A = torch.randint(-128, 127, (16, 64), dtype=torch.int8, device="cuda")
+        B = torch.randint(-128, 127, (32, 64), dtype=torch.int8, device="cuda")
+        expected = torch.ops.bitsandbytes.int8_linear_matmul.default(A, B)
+
+        buffer = torch.full((16, 64), -1, dtype=torch.int32, device="cuda")
+        out = buffer[:, :32]
+        assert not out.is_contiguous()
+        torch.ops.bitsandbytes.int8_linear_matmul.out(A, B, out)
+        assert (buffer[:, 32:] == -1).all()
+        torch.testing.assert_close(out, expected)
+
     @pytest.mark.parametrize("device", get_available_devices())
     @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=id_formatter("dtype"))
     @pytest.mark.parametrize("blocksize", [64, 128, 256])
