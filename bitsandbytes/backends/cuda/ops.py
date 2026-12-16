@@ -100,8 +100,8 @@ def _int8_linear_matmul_impl(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor
         raise ValueError("A must be int8")
     if A.ndim != 2:
         raise ValueError("Only two dimensional matrices are supported for argument B")
-    if B.ndim not in (2, 3):
-        raise ValueError("Only two or three dimensional matrices are supported for argument A")
+    if B.ndim < 1:
+        raise ValueError("Argument A must have at least one dimension")
     if prod(shapeB) <= 0:
         raise ValueError(f"Input tensor dimensions need to be > 0: {shapeB}")
     if out.dtype != torch.int32:
@@ -237,7 +237,7 @@ def _(A: torch.Tensor, threshold=0.0):
 
     if threshold > 0.0:
         # TODO we could improve perf of this
-        outliers = A.abs() >= threshold
+        outliers = A.view(rows, cols).abs() >= threshold
 
         if outliers.any():
             outlier_cols = torch.argwhere(outliers.any(dim=0)).view(-1)
@@ -259,7 +259,7 @@ def _(A: torch.Tensor, threshold=0.0):
     # Zero out values from outlier columns across all rows.
     # The kernel will handle this for outliers themselves, so we can optimize for rows=1.
     if rows > 1 and outlier_cols is not None:
-        out_row[:, outlier_cols] = 0
+        out_row.view(rows, cols)[:, outlier_cols] = 0
 
     return out_row, row_stats, outlier_cols
 
@@ -276,10 +276,11 @@ def _(
     )
 
     # PyTorch impl for colwise
-    col_stats, outlier_mask = _get_col_absmax(A, threshold=threshold)
+    A_2d = A.reshape(-1, A.shape[-1])
+    col_stats, outlier_mask = _get_col_absmax(A_2d, threshold=threshold)
     if threshold > 0.0 and outlier_mask is not None:
-        A = A.masked_fill(outlier_mask, 0.0)
-    quant_col = torch.round(A.mul(127.0) / col_stats.unsqueeze(0)).to(torch.int8)
+        A_2d = A_2d.masked_fill(outlier_mask, 0.0)
+    quant_col = torch.round(A_2d.mul(127.0) / col_stats.unsqueeze(0)).to(torch.int8).reshape(A.shape)
 
     return quant_row, quant_col, row_stats, col_stats.flatten().float(), outlier_cols
 
@@ -293,7 +294,7 @@ def _get_col_absmax(
 
     outlier_mask = None
 
-    absA = A.abs().view(-1, A.shape[-1])
+    absA = A.abs().reshape(-1, A.shape[-1])
 
     if threshold > 0.0:
         # Filter outliers from stats when enabled
