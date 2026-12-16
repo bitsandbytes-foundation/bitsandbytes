@@ -92,6 +92,75 @@ class TestLLMInt8Ops:
 
         opcheck(torch.ops.bitsandbytes.int8_scaled_mm, (A, B, row_stats, col_stats, bias, dtype))
 
+    @pytest.mark.parametrize("shape", [(64,), (2, 4, 64), (2, 3, 4, 64)], ids=str)
+    @pytest.mark.parametrize("threshold", [0.0, 6.0], ids=id_formatter("threshold"))
+    def test_cuda_int8_ops_arbitrary_ranks(self, requires_cuda, shape, threshold):
+        torch.manual_seed(0)
+        A = torch.rand(shape, dtype=torch.float16, device="cuda")
+        # Place a single outlier in column 3 of the first row only, so multi-row inputs
+        # also verify that column 3 is zeroed across every row (not along an inner dim).
+        A.reshape(-1, shape[-1])[0, 3] = 8.0
+        A_2d = A.reshape(-1, shape[-1])
+
+        out_row, row_stats, outlier_cols = torch.ops.bitsandbytes.int8_vectorwise_quant(A, threshold=threshold)
+        ref_row, ref_stats, ref_outliers = torch.ops.bitsandbytes.int8_vectorwise_quant(A_2d, threshold=threshold)
+
+        assert out_row.shape == shape
+        torch.testing.assert_close(out_row, ref_row.reshape(shape))
+        torch.testing.assert_close(row_stats, ref_stats)
+        if threshold > 0.0:
+            assert outlier_cols is not None
+            torch.testing.assert_close(outlier_cols, ref_outliers)
+            assert outlier_cols.tolist() == [3]
+            assert (out_row[..., 3] == 0).all()
+        else:
+            assert outlier_cols is None
+        opcheck(torch.ops.bitsandbytes.int8_vectorwise_quant, (A, threshold))
+
+        # int8_double_quant across arbitrary ranks (and non-contiguous input).
+        q_row, q_col, r_stats, c_stats, dq_outliers = torch.ops.bitsandbytes.int8_double_quant(A, threshold=threshold)
+        ref_q_row, ref_q_col, ref_r_stats, ref_c_stats, ref_dq_outliers = torch.ops.bitsandbytes.int8_double_quant(
+            A_2d, threshold=threshold
+        )
+        assert q_row.shape == shape
+        assert q_col.shape == shape
+        torch.testing.assert_close(q_row, ref_q_row.reshape(shape))
+        torch.testing.assert_close(q_col, ref_q_col.reshape(shape))
+        torch.testing.assert_close(r_stats, ref_r_stats)
+        torch.testing.assert_close(c_stats, ref_c_stats)
+        if threshold > 0.0:
+            torch.testing.assert_close(dq_outliers, ref_dq_outliers)
+
+        # int8_linear_matmul (.default and .out) and int8_scaled_mm across arbitrary ranks.
+        B = torch.randint(-128, 127, (32, shape[-1]), dtype=torch.int8, device="cuda")
+        col_stats = torch.rand(32, dtype=torch.float32, device="cuda")
+        bias = torch.randn(32, dtype=torch.float16, device="cuda")
+        expected_shape = (*shape[:-1], 32)
+
+        mm_out = torch.ops.bitsandbytes.int8_linear_matmul.default(out_row, B)
+        mm_ref = torch.ops.bitsandbytes.int8_linear_matmul.default(ref_row, B).reshape(expected_shape)
+        assert mm_out.shape == expected_shape
+        torch.testing.assert_close(mm_out, mm_ref)
+        opcheck(torch.ops.bitsandbytes.int8_linear_matmul.default, (out_row, B))
+
+        mm_buf = torch.empty(expected_shape, dtype=torch.int32, device="cuda")
+        torch.ops.bitsandbytes.int8_linear_matmul.out(out_row, B, mm_buf)
+        torch.testing.assert_close(mm_buf, mm_ref)
+        opcheck(torch.ops.bitsandbytes.int8_linear_matmul.out, (out_row, B, mm_buf))
+
+        scaled_out = torch.ops.bitsandbytes.int8_scaled_mm(
+            out_row, B, row_stats, col_stats, bias=bias, dtype=torch.float16
+        )
+        scaled_ref = torch.ops.bitsandbytes.int8_scaled_mm(
+            ref_row, B, ref_stats, col_stats, bias=bias, dtype=torch.float16
+        ).reshape(expected_shape)
+        assert scaled_out.shape == expected_shape
+        torch.testing.assert_close(scaled_out, scaled_ref)
+        opcheck(
+            torch.ops.bitsandbytes.int8_scaled_mm,
+            (out_row, B, row_stats, col_stats, bias, torch.float16),
+        )
+
 
 class TestInt8BlockwiseQuantOps:
     @pytest.mark.parametrize("device", get_available_devices())

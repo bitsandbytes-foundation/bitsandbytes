@@ -135,7 +135,7 @@ class MatMul8bitLt(torch.autograd.Function):
         if A.dtype != torch.float16 and not _is_compiling():
             _warn_int8_cast_once(A.dtype)
 
-        if len(A.shape) == 3:
+        if A.ndim != 2:
             A = A.reshape(-1, A.shape[-1])
 
         # 1. Quantize A. Note that as a side-effect, outliers are suppressed in CA/CAt.
@@ -200,7 +200,7 @@ class MatMul8bitLt(torch.autograd.Function):
 
         output_shape = (*input_shape[:-1], state.CB.shape[0])
 
-        if len(input_shape) == 3:
+        if len(input_shape) != 2:
             return output.reshape(output_shape)
 
         return output

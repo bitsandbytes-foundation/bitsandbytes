@@ -367,6 +367,59 @@ def test_linear8bitlt_device_movement(device):
 
 @pytest.mark.parametrize("device", get_available_devices())
 @pytest.mark.parametrize("threshold", [0.0, 6.0], ids=id_formatter("threshold"))
+@pytest.mark.parametrize("shape", [(64,), (2, 3, 4, 64)])
+def test_linear8bitlt_inference_input_shape(device, threshold, shape):
+    # A single token and a channels-last image grid both project along the last axis.
+    layer = Linear8bitLt(64, 32, has_fp16_weights=False, threshold=threshold).to(device).eval()
+    x = torch.rand(shape, dtype=torch.float16, device=device)
+    x[..., 1] = 8.0  # Exercise mixed-precision decomposition when the threshold is enabled.
+
+    with torch.no_grad():
+        expected = layer(x.reshape(-1, 64)).reshape(*shape[:-1], 32)
+        actual = layer(x)
+
+    torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.parametrize("threshold", [0.0, 6.0], ids=id_formatter("threshold"))
+@pytest.mark.parametrize("bias", TRUE_FALSE, ids=id_formatter("bias"))
+def test_linear8bitlt_arbitrary_rank_and_non_contiguous(device, threshold, bias):
+    torch.manual_seed(0)
+    ref = torch.nn.Linear(64, 32, bias=bias, dtype=torch.float16)
+    layer = Linear8bitLt(64, 32, bias=bias, has_fp16_weights=False, threshold=threshold)
+    layer.load_state_dict(ref.state_dict())
+    ref = ref.to(device).eval()
+    layer = layer.to(device).eval()
+
+    # Cover 1D strided vector, 1D without outliers, 4D channels-last (NHWC), and 5D.
+    x_1d_strided = torch.randn(128, dtype=torch.float16, device=device)[::2]
+    x_1d_strided[1] = 8.0
+    assert not x_1d_strided.is_contiguous()
+
+    x_4d_nhwc = torch.randn(2, 64, 3, 4, dtype=torch.float16, device=device).permute(0, 2, 3, 1)
+    x_4d_nhwc[..., 1] = 8.0
+    assert not x_4d_nhwc.is_contiguous()
+
+    x_5d = torch.randn(2, 2, 2, 3, 64, dtype=torch.float16, device=device)
+    x_5d[..., 1] = 8.0
+
+    # Also test a 1D input with no outliers when threshold > 0.
+    x_1d_no_outliers = torch.rand(64, dtype=torch.float16, device=device)
+
+    for x in (x_1d_strided, x_1d_no_outliers, x_4d_nhwc, x_5d):
+        with torch.no_grad():
+            expected_2d = layer(x.reshape(-1, 64)).reshape(*x.shape[:-1], 32)
+            actual = layer(x)
+            fp16_ref = ref(x)
+
+        assert actual.shape == (*x.shape[:-1], 32)
+        torch.testing.assert_close(actual, expected_2d)
+        torch.testing.assert_close(actual, fp16_ref, atol=0.1, rtol=0.05)
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.parametrize("threshold", [0.0, 6.0], ids=id_formatter("threshold"))
 def test_linear8bitlt_non_contiguous_input(device, threshold):
     # Pooling and last-token heads pass strided views of the hidden states to the layer,
     # e.g. hidden_states[:, 0] (BERT-style pooler) or hidden_states[:, -1:, :].
