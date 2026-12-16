@@ -182,11 +182,10 @@ class AdEMAMix(Optimizer2State):
             return
 
         # Ensure contiguous memory layout
-        p.data = p.data.contiguous()
-        p.grad = p.grad.contiguous()
+        param = p.contiguous()
 
         state = self.state[p]
-        grad = p.grad
+        grad = p.grad.contiguous()
 
         state["step"] += 1
         step = state["step"]
@@ -218,7 +217,7 @@ class AdEMAMix(Optimizer2State):
             F.optimizer_update_32bit(
                 self.optimizer_name,
                 grad,
-                p,
+                param,
                 state["state1"],
                 beta1,
                 config["eps"],
@@ -238,7 +237,7 @@ class AdEMAMix(Optimizer2State):
             F.optimizer_update_8bit_blockwise(
                 self.optimizer_name,
                 grad,
-                p,
+                param,
                 state["state1"],
                 state["state2"],
                 config["betas"][0],
@@ -256,6 +255,9 @@ class AdEMAMix(Optimizer2State):
                 gnorm_scale=1.0,
                 skip_zeros=config["skip_zeros"],
             )
+
+        if param is not p:
+            p.copy_(param)
 
     def _get_state_double_buffer(self, p, dtype=torch.float32):
         if p.device.type not in _PAGED_DEVICE_TYPES or not self.is_paged or p.numel() < 1e5:

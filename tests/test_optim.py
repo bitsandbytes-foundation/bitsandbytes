@@ -886,3 +886,71 @@ def test_adagrad8bit_rejects_non_8_optim_bits():
         bnb.optim.Adagrad8bit(p, optim_bits=32)
     # default (optim_bits=8) still constructs
     bnb.optim.Adagrad8bit(p)
+
+
+@pytest.mark.parametrize(
+    ("optimizer_cls", "kwargs"),
+    [
+        (bnb.optim.AdamW32bit, {}),
+        (bnb.optim.AdamW8bit, {"min_8bit_size": 0}),
+        (bnb.optim.Lion, {}),
+        (bnb.optim.AdEMAMix, {"t_alpha": 4}),
+    ],
+)
+@pytest.mark.parametrize("noncontiguous", [False, True])
+def test_optimizer_step_preserves_parameter_storage(optimizer_cls, kwargs, noncontiguous):
+    storage = torch.arange(40, dtype=torch.float32).reshape(5, 8) / 40
+    view = storage.T if noncontiguous else storage
+    param = torch.nn.Parameter(view)
+    reference = torch.nn.Parameter(view.detach().clone(memory_format=torch.contiguous_format))
+    optimizer = optimizer_cls([param], **kwargs)
+    reference_optimizer = optimizer_cls([reference], **kwargs)
+    gradients = torch.linspace(0.1, 1.0, param.numel()).reshape(param.shape)
+
+    for scale in (1.0, -0.4):
+        (param * gradients * scale).sum().backward()
+        (reference * gradients * scale).sum().backward()
+        grad = param.grad
+        optimizer.step()
+        reference_optimizer.step()
+
+        assert param.data_ptr() == view.data_ptr()
+        assert param.stride() == view.stride()
+        assert param.grad is grad
+        torch.testing.assert_close(view, reference)
+        optimizer.zero_grad()
+        reference_optimizer.zero_grad()
+
+
+@pytest.mark.parametrize("move_to_device", [False, True])
+def test_optimizer_loads_legacy_strided_state(move_to_device):
+    initial = torch.linspace(-0.8, 0.9, 24).reshape(4, 6)
+    param = torch.nn.Parameter(initial.clone())
+    optimizer = bnb.optim.AdamW32bit([param], lr=0.1)
+    param.grad = torch.linspace(0.1, 1.0, 24).reshape(param.shape)
+    optimizer.step()
+
+    checkpoint = optimizer.state_dict()
+    state = checkpoint["state"][0][optimizer._FSDP_WRAPPED_QUANT_STATE_KEY]
+    for key in ("state1", "state2"):
+        value = state[key]
+        state[key] = value.T.contiguous().T
+        assert not state[key].is_contiguous()
+
+    view = param.detach().T.contiguous().T
+    resumed_param = torch.nn.Parameter(view)
+    resumed = bnb.optim.AdamW32bit([resumed_param], lr=0.1)
+    resumed.load_state_dict(checkpoint, move_to_device=move_to_device)
+
+    for key in ("state1", "state2"):
+        restored = resumed.state[resumed_param][key]
+        assert restored.is_contiguous()
+        torch.testing.assert_close(restored, state[key], check_dtype=True, rtol=0, atol=0)
+
+    new_grad = torch.linspace(1.2, -0.3, 24).reshape(param.shape)
+    param.grad = new_grad
+    resumed_param.grad = new_grad
+    optimizer.step()
+    resumed.step()
+    assert resumed_param.data_ptr() == view.data_ptr()
+    torch.testing.assert_close(view, param)
