@@ -310,7 +310,7 @@ def _(A: torch.Tensor, absmax: torch.Tensor, code: torch.Tensor, blocksize: int,
         dtype in (torch.float16, torch.bfloat16, torch.float32),
         lambda: f"Blockwise dequantization only supports 16/32-bit floats, but got {dtype}",
     )
-    return torch.empty_like(A, dtype=dtype)
+    return torch.empty(A.shape, device=A.device, dtype=dtype)
 
 
 torch.library.define(
@@ -347,7 +347,7 @@ def _(A: torch.Tensor, code: torch.Tensor, blocksize: int) -> tuple[torch.Tensor
     n = A.numel()
     blocks = -(n // -blocksize)
     absmax = torch.empty((blocks,), device=A.device, dtype=torch.float32)
-    out = torch.empty_like(A, dtype=torch.uint8)
+    out = torch.empty(A.shape, device=A.device, dtype=torch.uint8)
     return out, absmax
 
 
