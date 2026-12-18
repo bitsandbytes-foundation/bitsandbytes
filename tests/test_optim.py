@@ -886,3 +886,61 @@ def test_adagrad8bit_rejects_non_8_optim_bits():
         bnb.optim.Adagrad8bit(p, optim_bits=32)
     # default (optim_bits=8) still constructs
     bnb.optim.Adagrad8bit(p)
+
+
+def _check_ademamix8bit_partial_block(optim_cls, n: int, device: str, steps: int = 50):
+    lr, b1, b2, b3, alpha, eps = 1e-3, 0.9, 0.999, 0.9999, 5.0, 1e-8
+    torch.manual_seed(0)
+    p0 = torch.randn(n, dtype=torch.float64) * 0.5
+    p = torch.nn.Parameter(p0.to(device=device, dtype=torch.float32))
+    opt = optim_cls([p], lr=lr, betas=(b1, b2, b3), alpha=alpha, eps=eps, weight_decay=0.0)
+
+    ref_p = p0.clone()
+    m1 = torch.zeros(n, dtype=torch.float64)
+    m2 = torch.zeros(n, dtype=torch.float64)
+    nu = torch.zeros(n, dtype=torch.float64)
+
+    for t in range(1, steps + 1):
+        g = torch.randn(n, dtype=torch.float64) * 0.01
+        p.grad = g.to(device=device, dtype=torch.float32)
+        opt.step()
+
+        m1 = b1 * m1 + (1.0 - b1) * g
+        m2 = b3 * m2 + (1.0 - b3) * g
+        nu = b2 * nu + (1.0 - b2) * g * g
+        ref_p = ref_p - lr * (m1 / (1.0 - b1**t) + alpha * m2) / ((nu / (1.0 - b2**t)).sqrt() + eps)
+
+    scale = (ref_p - p0).abs().max().item()
+    err = (p.detach().cpu().double() - ref_p).abs() / scale
+    tail = n - (n % 256)
+    assert err[:256].max().item() < 0.05, f"First block relative error too high: {err[:256].max().item():.4f}"
+    assert err[tail:].max().item() < 0.05, f"Last partial block relative error too high: {err[tail:].max().item():.4f}"
+    assert err.max().item() < 0.05, f"Max relative error too high: {err.max().item():.4f}"
+
+
+@pytest.mark.parametrize(
+    "optim_name,optim_cls",
+    [
+        ("ademamix8bit", bnb.optim.AdEMAMix8bit),
+        ("paged_ademamix8bit", bnb.optim.PagedAdEMAMix8bit),
+    ],
+    ids=["AdEMAMix8bit", "PagedAdEMAMix8bit"],
+)
+@pytest.mark.parametrize("n", [4097, 4351, 5000, 100000], ids=id_formatter("n"))
+@pytest.mark.parametrize("device", get_available_devices(), ids=id_formatter("device"))
+def test_ademamix8bit_partial_block(optim_name, optim_cls, n, device):
+    if device not in ("cuda", "xpu") and optim_name.startswith("paged_"):
+        pytest.skip(f"Paged optimizers are not meaningful on {device}")
+    if optim_name.startswith("paged_") and sys.platform == "win32":
+        pytest.skip("Paged optimizers can have issues on Windows.")
+
+    _check_ademamix8bit_partial_block(optim_cls, n=n, device=device)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA with Triton is required")
+@pytest.mark.parametrize("n", [4351, 5000], ids=id_formatter("n"))
+def test_ademamix8bit_triton_partial_block(monkeypatch, n):
+    from bitsandbytes.backends.triton import ops as triton_ops
+
+    monkeypatch.setattr(F, "optimizer_update_8bit_blockwise", triton_ops.optimizer_update_8bit_blockwise)
+    _check_ademamix8bit_partial_block(bnb.optim.AdEMAMix8bit, n=n, device="cuda")
