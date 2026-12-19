@@ -1148,7 +1148,9 @@ class Linear8bitLt(nn.Linear):
                     weight_scb.copy_(input_param)
                     if self.state.SCB is not None:
                         self.state.SCB = weight_scb
-                elif self.state.SCB is not None:
+                elif self.state.SCB is not None and isinstance(self.weight, Int8Params):
+                    # Only valid while the weight is still the quantized Int8Params; with
+                    # load_state_dict(assign=True) it has been replaced by a plain Parameter.
                     self.state.SCB.copy_(input_param)
                 else:
                     # buffers not yet initialized, can't access them directly without quantizing first

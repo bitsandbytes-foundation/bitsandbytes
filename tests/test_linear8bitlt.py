@@ -281,6 +281,28 @@ def test_linear8bitlt_load_state_dict_after_forward(device, threshold):
 
 @pytest.mark.parametrize("device", get_available_devices())
 @pytest.mark.parametrize("threshold", [0.0, 6.0], ids=id_formatter("threshold"))
+def test_linear8bitlt_load_state_dict_assign_after_forward_raises(device, threshold):
+    # With assign=True the int8 weight is replaced by a plain Parameter, so the row scales
+    # can't be restored into layer.state; fail at load time instead of on the next forward.
+    def make_layer(seed):
+        torch.manual_seed(seed)
+        fp16 = torch.nn.Linear(32, 48).half()
+        layer = Linear8bitLt(32, 48, has_fp16_weights=False, threshold=threshold)
+        layer.load_state_dict(fp16.state_dict())
+        return layer.to(device)
+
+    x = torch.randn(4, 32, dtype=torch.half, device=device)
+    checkpoint = make_layer(seed=0).state_dict()
+
+    target = make_layer(seed=1)
+    target(x)
+
+    with pytest.raises(RuntimeError, match="Loading a quantized checkpoint into non-quantized Linear8bitLt"):
+        target.load_state_dict(checkpoint, strict=True, assign=True)
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.parametrize("threshold", [0.0, 6.0], ids=id_formatter("threshold"))
 @pytest.mark.parametrize("bias", TRUE_FALSE, ids=id_formatter("bias"))
 @pytest.mark.parametrize("fullgraph", TRUE_FALSE, ids=id_formatter("fullgraph"))
 @pytest.mark.parametrize("mode", ["default", "reduce-overhead"], ids=id_formatter("mode"))
