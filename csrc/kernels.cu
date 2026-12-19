@@ -1457,7 +1457,7 @@ __global__ void kgemm_4bit_inference_naive(
     const int warp_idx = threadIdx.x / BNB_WARP_SIZE;
     const int warp_lane = threadIdx.x % BNB_WARP_SIZE;
     const int row_B = (THREADS / BNB_WARP_SIZE) * blockIdx.x + warp_idx;
-    const int offset_B = ldb * row_B;
+    const int64_t offset_B = static_cast<int64_t>(ldb) * row_B;
     const int num_values_8bit = num_values_4bit / 2;
     float local_C = 0.0f;
 
@@ -1481,7 +1481,7 @@ __global__ void kgemm_4bit_inference_naive(
         // Since blocksize will always be a power-of-2, we avoid more expensive
         // division by the blocksize and instead use a shift operation.
         // This is equivalent to (i+threadId.x*NUM_PER_TH)/blocksize.
-        const int absidx = ((2 * offset_B) + inner_idx) >> (31 - __clz(blocksize));
+        const int64_t absidx = ((2 * offset_B) + inner_idx) >> (31 - __clz(blocksize));
 
         local_absmax = __ldg(&(absmax[absidx]));
 
