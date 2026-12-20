@@ -66,9 +66,9 @@ def _quantize_blockwise_compute(
     absmax = A_com.abs().max(dim=-1)[0]
     scaled = torch.clamp(A_com * (1.0 / absmax.clamp(min=1e-38).view(-1, 1)), -1, 1).reshape(-1)
     if rem:
-        am = A_flat[full:].abs().max().clamp(min=1e-38)
+        am = A_flat[full:].abs().max()
         absmax = torch.cat([absmax, am.unsqueeze(0)])
-        scaled = torch.cat([scaled, torch.clamp(A_flat[full:] / am, -1, 1)])
+        scaled = torch.cat([scaled, torch.clamp(A_flat[full:] / am.clamp(min=1e-38), -1, 1)])
     bounds = (code[:-1] + code[1:]) / 2
     n_bounds = bounds.shape[0]
     n_iters = n_bounds.bit_length()
@@ -104,9 +104,9 @@ def _quantize_4bit_compute(
     absmax = A_com.abs().max(dim=-1)[0]
     scaled = torch.clamp(A_com * (1.0 / absmax.clamp(min=1e-38).view(-1, 1)), -1, 1).reshape(-1)
     if rem:
-        am = A_flat[full:].abs().max().clamp(min=1e-38)
+        am = A_flat[full:].abs().max()
         absmax = torch.cat([absmax, am.unsqueeze(0)])
-        scaled = torch.cat([scaled, torch.clamp(A_flat[full:] / am, -1, 1)])
+        scaled = torch.cat([scaled, torch.clamp(A_flat[full:] / am.clamp(min=1e-38), -1, 1)])
     if scaled.numel() % 2:
         scaled = torch.nn.functional.pad(scaled, (0, 1))
     idx = torch.zeros(scaled.shape, dtype=torch.int8, device=scaled.device)

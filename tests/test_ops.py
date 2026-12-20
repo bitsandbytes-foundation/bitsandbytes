@@ -63,6 +63,26 @@ class TestLLMInt8Ops:
         opcheck(torch.ops.bitsandbytes.int8_vectorwise_quant, (A, threshold))
 
     @pytest.mark.parametrize("device", get_available_devices())
+    @pytest.mark.parametrize("threshold", [0.0, 6.0])
+    def test_int8_vectorwise_quant_zero_row(self, device, threshold):
+        A = torch.tensor(
+            [
+                [0.0, 0.0, 0.0, 0.0],
+                [10.0, 0.0, 0.0, 0.0],
+                [1.0, 2.0, 3.0, 4.0],
+            ],
+            dtype=torch.float16,
+            device=device,
+        )
+        out_row, row_stats, _ = torch.ops.bitsandbytes.int8_vectorwise_quant(A, threshold)
+        assert row_stats[0].item() == 0.0
+        assert torch.equal(out_row[0], torch.zeros(4, dtype=torch.int8, device=device))
+        if threshold > 0.0:
+            assert row_stats[1].item() == 0.0
+            assert torch.equal(out_row[1], torch.zeros(4, dtype=torch.int8, device=device))
+        assert out_row[2, 3].item() == 127
+
+    @pytest.mark.parametrize("device", get_available_devices())
     def test_int8_mm_dequant(self, device):
         A = torch.randint(-128, 127, (256, 256), dtype=torch.int32, device=device)
         row_stats = torch.randn(256, dtype=torch.float32, device=device)
@@ -113,6 +133,16 @@ class TestInt8BlockwiseQuantOps:
         assert absmax.dtype == torch.float32
 
         opcheck(torch.ops.bitsandbytes.quantize_blockwise, (A, code, blocksize))
+
+    @pytest.mark.parametrize("device", get_available_devices())
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=id_formatter("dtype"))
+    def test_quantize_blockwise_zero_remainder_block(self, device, dtype):
+        code = bitsandbytes.functional.create_dynamic_map().to(device)
+        A = torch.zeros(70, dtype=dtype, device=device)
+        q, absmax = torch.ops.bitsandbytes.quantize_blockwise(A, code, 64)
+        assert torch.equal(absmax.cpu(), torch.zeros(absmax.shape, dtype=absmax.dtype))
+        dq = torch.ops.bitsandbytes.dequantize_blockwise(q, absmax, code, 64, dtype)
+        assert torch.equal(dq.cpu(), A.cpu())
 
     @pytest.mark.parametrize("device", get_available_devices())
     @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=id_formatter("dtype"))
@@ -184,6 +214,16 @@ class Test4bitBlockwiseQuantOps:
 
         # Verify output is finite (no NaN/Inf)
         assert torch.isfinite(out).all(), "Dequantized output contains NaN or Inf"
+
+    @pytest.mark.parametrize("device", get_available_devices())
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=id_formatter("dtype"))
+    @pytest.mark.parametrize("quant_type", ["fp4", "nf4"])
+    def test_quantize_4bit_zero_remainder_block(self, device, dtype, quant_type):
+        A = torch.zeros(70, dtype=dtype, device=device)
+        packed, absmax = torch.ops.bitsandbytes.quantize_4bit(A, 64, quant_type, torch.uint8)
+        assert torch.equal(absmax.cpu(), torch.zeros(absmax.shape, dtype=absmax.dtype))
+        out = torch.ops.bitsandbytes.dequantize_4bit(packed, absmax, 64, quant_type, A.shape, dtype)
+        assert torch.equal(out.cpu(), A.cpu())
 
     @pytest.mark.parametrize("device", get_available_devices())
     @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=id_formatter("dtype"))

@@ -163,8 +163,9 @@ def _(A: torch.Tensor, threshold=0.0):
     # Get absmax for each row.
     row_stats = torch.max(A.abs(), dim=1).values.float()
 
-    # Quantize row-wise to int8.
-    out_row = torch.round(A * (127.0 / row_stats.unsqueeze(-1))).to(torch.int8)
+    # Quantize row-wise to int8 without 0 * (127 / 0) = NaN on all-zero rows.
+    scale = torch.where(row_stats > 0, 127.0 / row_stats.clamp(min=1e-38), 0.0).unsqueeze(-1)
+    out_row = torch.round(A * scale).to(torch.int8)
 
     # Zero out values from outlier columns across all rows.
     if rows > 1 and outlier_cols is not None:
@@ -188,9 +189,9 @@ def _(A: torch.Tensor, code: torch.Tensor, blocksize: int) -> tuple[torch.Tensor
     absmax = A_com.abs().max(dim=-1)[0]
     scaled = torch.clamp(A_com * (1.0 / absmax.clamp(min=1e-38).view(-1, 1)), -1, 1).reshape(-1)
     if rem:
-        am = A_flat[full:].abs().max().clamp(min=1e-38)
+        am = A_flat[full:].abs().max()
         absmax = torch.cat([absmax, am.unsqueeze(0)])
-        scaled = torch.cat([scaled, torch.clamp(A_flat[full:] / am, -1, 1)])
+        scaled = torch.cat([scaled, torch.clamp(A_flat[full:] / am.clamp(min=1e-38), -1, 1)])
     bounds = (code[:-1] + code[1:]) / 2  # code is always sorted (same assumption as CUDA kernel)
     q = torch.bucketize(scaled, bounds, out_int32=True).to(torch.uint8)
     return q.reshape(A.shape), absmax
@@ -254,9 +255,9 @@ def _(
     absmax = A_com.abs().max(dim=-1)[0]
     scaled = torch.clamp(A_com * (1.0 / absmax.clamp(min=1e-38).view(-1, 1)), -1, 1).reshape(-1)
     if rem:
-        am = A_flat[full:].abs().max().clamp(min=1e-38)
+        am = A_flat[full:].abs().max()
         absmax = torch.cat([absmax, am.unsqueeze(0)])
-        scaled = torch.cat([scaled, torch.clamp(A_flat[full:] / am, -1, 1)])
+        scaled = torch.cat([scaled, torch.clamp(A_flat[full:] / am.clamp(min=1e-38), -1, 1)])
     if scaled.numel() % 2:
         scaled = torch.nn.functional.pad(scaled, (0, 1))
     q = torch.bucketize(scaled, bounds, out_int32=True)
