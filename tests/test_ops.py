@@ -4,7 +4,14 @@ import pytest
 import torch
 
 import bitsandbytes
-from tests.helpers import TRUE_FALSE, describe_dtype, get_available_devices, id_formatter, is_supported_on_hpu
+from tests.helpers import (
+    TRUE_FALSE,
+    describe_dtype,
+    get_available_devices,
+    id_formatter,
+    is_supported_on_hpu,
+    torch_save_to_buffer,
+)
 
 opcheck = torch.library.opcheck
 
@@ -148,6 +155,28 @@ class Test4bitBlockwiseQuantOps:
         actual = bitsandbytes.functional.dequantize_4bit(packed, state)
         expected = bitsandbytes.functional.dequantize_4bit(byte_packed, byte_state)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        transposed = bitsandbytes.functional.dequantize_4bit(packed.t(), state)
+        torch.testing.assert_close(transposed, expected.t(), rtol=0, atol=0)
+
+    @pytest.mark.parametrize("shape", [(1, 34), (1, 6), (1, 1, 6)])
+    def test_dequantize_4bit_cpu_padded_checkpoint(self, shape):
+        # 17 bytes need three padding bytes. Three bytes fit in one FP32
+        # element, where the canonical packed shape is already (1, 1).
+        values = torch.linspace(-1, 1, prod(shape)).reshape(shape)
+        packed, state = bitsandbytes.functional.quantize_4bit(
+            values, quant_type="nf4", quant_storage=torch.float32, compress_statistics=True
+        )
+        checkpoint = torch_save_to_buffer((packed, state.as_dict(packed=True)))
+        restored, metadata = torch.load(checkpoint, weights_only=True)
+        restored_state = bitsandbytes.functional.QuantState.from_dict(metadata, device=restored.device)
+
+        byte_packed, byte_state = bitsandbytes.functional.quantize_4bit(
+            values, quant_type="nf4", compress_statistics=True
+        )
+        actual = bitsandbytes.functional.dequantize_4bit(restored, restored_state)
+        expected = bitsandbytes.functional.dequantize_4bit(byte_packed, byte_state)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert torch.equal(restored.view(torch.uint8), packed.view(torch.uint8))
 
     @pytest.mark.parametrize("device", get_available_devices())
     @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=id_formatter("dtype"))
