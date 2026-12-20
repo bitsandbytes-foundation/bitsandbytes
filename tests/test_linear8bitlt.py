@@ -1,5 +1,6 @@
 from contextlib import nullcontext
 import copy
+import io
 import os
 import pickle
 import platform
@@ -268,6 +269,12 @@ def test_linear8bitlt_load_state_dict_after_forward(device, threshold):
     expected = source(x)
     checkpoint = source.state_dict()
 
+    # Round-trip through serialization, as a saved checkpoint would be reloaded.
+    buffer = io.BytesIO()
+    torch.save(checkpoint, buffer)
+    buffer.seek(0)
+    checkpoint = torch.load(buffer, weights_only=True)
+
     target = make_layer(seed=1)
     target(x)
     assert target.weight.SCB is None and target.state.SCB is not None
@@ -292,7 +299,10 @@ def test_linear8bitlt_load_state_dict_assign_after_forward_raises(device, thresh
         return layer.to(device)
 
     x = torch.randn(4, 32, dtype=torch.half, device=device)
-    checkpoint = make_layer(seed=0).state_dict()
+    buffer = io.BytesIO()
+    torch.save(make_layer(seed=0).state_dict(), buffer)
+    buffer.seek(0)
+    checkpoint = torch.load(buffer, weights_only=True)
 
     target = make_layer(seed=1)
     target(x)
