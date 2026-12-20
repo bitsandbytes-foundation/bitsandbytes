@@ -1,5 +1,6 @@
 from contextlib import nullcontext
 import copy
+import io
 import os
 import pickle
 import platform
@@ -247,6 +248,67 @@ def test_linear8bit_load_state_dict_raises_runtime_for_tied_weight():
 
     with pytest.raises(RuntimeError, match="Loading a quantized checkpoint into non-quantized Linear8bitLt"):
         linear.load_state_dict(state_dict, strict=False)
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.parametrize("threshold", [0.0, 6.0], ids=id_formatter("threshold"))
+def test_linear8bitlt_load_state_dict_after_forward(device, threshold):
+    # The first forward moves the row scales from weight.SCB into layer.state. Loading a
+    # quantized checkpoint afterwards (e.g. Trainer's load_best_model_at_end) must still
+    # restore both the int8 weight and the row scales.
+    def make_layer(seed):
+        torch.manual_seed(seed)
+        fp16 = torch.nn.Linear(32, 48).half()
+        layer = Linear8bitLt(32, 48, has_fp16_weights=False, threshold=threshold)
+        layer.load_state_dict(fp16.state_dict())
+        return layer.to(device)
+
+    x = torch.randn(4, 32, dtype=torch.half, device=device)
+
+    source = make_layer(seed=0)
+    expected = source(x)
+    checkpoint = source.state_dict()
+
+    # Round-trip through serialization, as a saved checkpoint would be reloaded.
+    buffer = io.BytesIO()
+    torch.save(checkpoint, buffer)
+    buffer.seek(0)
+    checkpoint = torch.load(buffer, weights_only=True)
+
+    target = make_layer(seed=1)
+    target(x)
+    assert target.weight.SCB is None and target.state.SCB is not None
+
+    target.load_state_dict(checkpoint, strict=True)
+
+    torch.testing.assert_close(target.state.SCB, checkpoint["SCB"])
+    torch.testing.assert_close(target(x), expected, rtol=0, atol=0)
+    torch.testing.assert_close(target.state_dict()["SCB"], checkpoint["SCB"])
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.parametrize("threshold", [0.0, 6.0], ids=id_formatter("threshold"))
+def test_linear8bitlt_load_state_dict_assign_after_forward_raises(device, threshold):
+    # With assign=True the int8 weight is replaced by a plain Parameter, so the row scales
+    # can't be restored into layer.state; fail at load time instead of on the next forward.
+    def make_layer(seed):
+        torch.manual_seed(seed)
+        fp16 = torch.nn.Linear(32, 48).half()
+        layer = Linear8bitLt(32, 48, has_fp16_weights=False, threshold=threshold)
+        layer.load_state_dict(fp16.state_dict())
+        return layer.to(device)
+
+    x = torch.randn(4, 32, dtype=torch.half, device=device)
+    buffer = io.BytesIO()
+    torch.save(make_layer(seed=0).state_dict(), buffer)
+    buffer.seek(0)
+    checkpoint = torch.load(buffer, weights_only=True)
+
+    target = make_layer(seed=1)
+    target(x)
+
+    with pytest.raises(RuntimeError, match="Loading a quantized checkpoint into non-quantized Linear8bitLt"):
+        target.load_state_dict(checkpoint, strict=True, assign=True)
 
 
 @pytest.mark.parametrize("device", get_available_devices())

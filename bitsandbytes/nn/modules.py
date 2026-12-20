@@ -1140,19 +1140,24 @@ class Linear8bitLt(nn.Linear):
         for key in unexpected_copy:
             input_name = key[len(prefix) :]
             if input_name == "SCB":
+                input_param = state_dict[key]
+                # The row scales live on the weight until the first forward pass, which
+                # moves them to self.state (see init_8bit_state) and clears weight.SCB.
                 weight_scb = getattr(self.weight, "SCB", None)
-                if weight_scb is None:
+                if weight_scb is not None:
+                    weight_scb.copy_(input_param)
+                    if self.state.SCB is not None:
+                        self.state.SCB = weight_scb
+                elif self.state.SCB is not None and isinstance(self.weight, Int8Params):
+                    # Only valid while the weight is still the quantized Int8Params; with
+                    # load_state_dict(assign=True) it has been replaced by a plain Parameter.
+                    self.state.SCB.copy_(input_param)
+                else:
                     # buffers not yet initialized, can't access them directly without quantizing first
                     raise RuntimeError(
                         "Loading a quantized checkpoint into non-quantized Linear8bitLt is "
                         "not supported. Please call module.cuda() before module.load_state_dict()",
                     )
-
-                input_param = state_dict[key]
-                weight_scb.copy_(input_param)
-
-                if self.state.SCB is not None:
-                    self.state.SCB = self.weight.SCB
 
                 unexpected_keys.remove(key)
 
