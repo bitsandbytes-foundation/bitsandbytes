@@ -135,6 +135,20 @@ class TestInt8BlockwiseQuantOps:
 
 
 class Test4bitBlockwiseQuantOps:
+    @pytest.mark.parametrize("storage_dtype", [torch.bfloat16, torch.float32])
+    @pytest.mark.parametrize("quant_type", ["fp4", "nf4"])
+    def test_dequantize_4bit_cpu_padded_storage(self, storage_dtype, quant_type):
+        # 51 packed bytes require one padding byte in either storage dtype.
+        values = torch.randn(3, 34)
+        packed, state = bitsandbytes.functional.quantize_4bit(
+            values, quant_type=quant_type, quant_storage=storage_dtype
+        )
+        byte_packed, byte_state = bitsandbytes.functional.quantize_4bit(values, quant_type=quant_type)
+
+        actual = bitsandbytes.functional.dequantize_4bit(packed, state)
+        expected = bitsandbytes.functional.dequantize_4bit(byte_packed, byte_state)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
     @pytest.mark.parametrize("device", get_available_devices())
     @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=id_formatter("dtype"))
     @pytest.mark.parametrize("storage_dtype", [torch.uint8, torch.bfloat16], ids=id_formatter("storage_dtype"))

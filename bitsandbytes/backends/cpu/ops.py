@@ -156,9 +156,12 @@ if not isinstance(lib, ErrorHandlerMockBNBNativeLibrary):
             code = _get_4bit_code(quant_type, A.device)
             return _dequantize_4bit_compute(A.reshape(-1), absmax, code, blocksize, shape, dtype)
 
-        # Enable non uint8 dtype
+        # The last storage element can include padding after the packed bytes.
         if A.dtype != torch.uint8:
+            padding = -(prod(shape) // 2) % A.element_size()
             A = A.view(torch.uint8)
+            if padding:
+                A = A.reshape(-1)[:-padding]
 
         # TODO: support half precision absmax
         if absmax.dtype != torch.float32:
