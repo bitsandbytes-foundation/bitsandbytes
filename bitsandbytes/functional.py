@@ -1074,7 +1074,8 @@ def dequantize_4bit(
     # BC shim: callers that pass the packed weight in transposed [1, (N*K+1)//2] form
     # receive the output transposed back to [K, N]. bnb's own paths no longer trigger
     # this since B is normalized to [(N*K+1)//2, 1] at the matmul_4bit entry point.
-    if A.shape[0] == 1:
+    # A single storage element already has shape (1, 1) in canonical form.
+    if A.shape[0] == 1 and A.numel() > 1:
         return out.t()
     return out
 
