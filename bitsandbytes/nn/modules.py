@@ -616,6 +616,10 @@ class Linear4bit(nn.Linear):
             and not self.training
             and x.requires_grad == False
             and not getattr(quant_state, "packing_format_for_cpu", False)
+            # The CPU layout packs 32 output rows at a time and stores
+            # one scale per complete quantization block within each row.
+            and quant_state.shape[0] % 32 == 0
+            and quant_state.shape[1] % quant_state.blocksize == 0
         ):
             self.weight.data, quant_state = _convert_weight_packed_for_cpu(self.weight.data, quant_state)
 

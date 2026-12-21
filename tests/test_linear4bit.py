@@ -29,6 +29,27 @@ storage = {
 }
 
 
+@pytest.mark.parametrize("out_features,in_features", [(1, 6), (3, 34), (33, 64), (32, 34)])
+def test_linear4bit_cpu_eval_unaligned(out_features, in_features):
+    layer = (
+        bnb.nn.Linear4bit(in_features, out_features, bias=False, quant_type="nf4", quant_storage=torch.float32)
+        .to("cpu")
+        .eval()
+    )
+    # Exercise the packing decision even on CPUs without AVX512 BF16.
+    layer.support_avx512bf16_for_cpu = True
+    x = torch.randn(2, in_features)
+    packed = layer.weight.data.view(torch.uint8).clone()
+    expected = torch.nn.functional.linear(
+        x, bnb.functional.dequantize_4bit(layer.weight.data, layer.weight.quant_state)
+    )
+    with torch.no_grad():
+        actual = layer(x)
+    torch.testing.assert_close(actual, expected)
+    assert not getattr(layer.weight.quant_state, "packing_format_for_cpu", False)
+    assert torch.equal(layer.weight.data.view(torch.uint8), packed)
+
+
 @pytest.mark.parametrize("device", get_available_devices())
 @pytest.mark.parametrize("quant_storage", ["uint8", "float16", "bfloat16", "float32"])
 @pytest.mark.parametrize("original_dtype", [torch.float16, torch.bfloat16])
