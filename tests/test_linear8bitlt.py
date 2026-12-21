@@ -409,3 +409,19 @@ def test_nested_linear8bitlt_device_movement(device, has_fp16_weights):
     torch.testing.assert_close(model(x.to(device)).cpu(), reference, rtol=0, atol=0)
     model.to("cpu")
     torch.testing.assert_close(model(x), cpu_reference, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+@torch.inference_mode()
+def test_nested_linear8bitlt_to_empty_before_forward(device):
+    def make_model():
+        layer = Linear8bitLt(32, 48, bias=False, has_fp16_weights=False)
+        return torch.nn.Sequential(layer).eval().to(device)
+
+    source, target = make_model(), make_model()
+    # Before the first forward, weight.CB must follow the new storage allocated by the parent.
+    target.to_empty(device=device)
+    target.load_state_dict(source.state_dict())
+
+    x = torch.randn(4, 32, dtype=torch.half, device=device)
+    torch.testing.assert_close(target(x), source(x), rtol=0, atol=0)
