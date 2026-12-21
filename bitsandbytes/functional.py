@@ -1708,6 +1708,9 @@ def _convert_weight_packed_for_cpu(qweight: torch.Tensor, quant_state: QuantStat
     low = qw[:, :BIT_COUNT]  # low 32
     packed = ((high << 4) | low).to(torch.uint8)  # combine
     final_qweight = packed.reshape(out_shape)
+    # The transposed BF16 scales used for inference cannot recover the
+    # checkpoint's FP32 values or nested codes. Keep the originals by reference.
+    quant_state._cpu_original_scales = (quant_state.absmax, quant_state.state2)
     if quant_state.nested:
         absmax = dequantize_blockwise(quant_state.absmax, quant_state.state2)
         absmax += quant_state.offset
@@ -1778,8 +1781,12 @@ def _convert_weight_packed_for_cpu_inverse(
     recovered_state = quant_state
     qweight = qweight.to(torch.uint8).reshape(recovered_state.original_qshape)
 
-    # quantize absmax
-    if recovered_state.original_nested:
+    if hasattr(recovered_state, "_cpu_original_scales"):
+        recovered_state.absmax, recovered_state.state2 = recovered_state._cpu_original_scales
+        recovered_state.nested = recovered_state.original_nested
+        del recovered_state._cpu_original_scales
+    elif recovered_state.original_nested:
+        # Older pickled CPU-packed weights only carry the inference scales.
         absmax = recovered_state.absmax.T.reshape(-1).to(recovered_state.original_dtype)
         offset = absmax.mean()
         qabsmax, state2 = quantize_blockwise(absmax - offset, blocksize=256)
@@ -1787,6 +1794,8 @@ def _convert_weight_packed_for_cpu_inverse(
         recovered_state.offset = offset
         recovered_state.state2 = state2
         recovered_state.nested = True
+    else:
+        recovered_state.absmax = recovered_state.absmax.T.reshape(-1).float()
 
     recovered_state.dtype = recovered_state.original_dtype
     recovered_state.packing_format_for_cpu = False

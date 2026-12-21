@@ -192,6 +192,24 @@ def test_linear_serialization(
         assert size_ratio < target_compression, ratio_error_msg
 
 
+@pytest.mark.parametrize("quant_type", ["nf4", "fp4"])
+@pytest.mark.parametrize("compress_statistics", TRUE_FALSE, ids=id_formatter("compress_statistics"))
+def test_linear4bit_cpu_packed_checkpoint_scales(quant_type, compress_statistics):
+    # Two scale blocks per row make a missing inverse transpose visible.
+    layer = bnb.nn.Linear4bit(128, 32, bias=False, quant_type=quant_type, compress_statistics=compress_statistics).to(
+        "cpu"
+    )
+    expected = {key: tensor.clone() for key, tensor in layer.state_dict().items()}
+
+    for _ in range(2):
+        # Exercise the layout change on any CPU without requiring AVX512 BF16.
+        layer.weight.data, layer.weight.quant_state = bnb.functional._convert_weight_packed_for_cpu(
+            layer.weight.data, layer.weight.quant_state
+        )
+        actual = layer.state_dict()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("device", get_available_devices())
 @pytest.mark.parametrize("quant_type", ["nf4", "fp4"])
 @pytest.mark.parametrize("blocksize", [32, 64, 128])
