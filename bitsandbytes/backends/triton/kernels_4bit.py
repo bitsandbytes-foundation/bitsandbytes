@@ -49,15 +49,19 @@ def quantize_fp4_blockwise_kernel(
     sign = tl.where(A_normalized < 0, 0b1000, 0b0000)
     A_absf = tl.abs(A_normalized)
 
+    # Thresholds are the largest float32 at or below the exact midpoint of
+    # adjacent codebook values, so comparing normalized inputs picks the nearest code.
     result = tl.where(
-        A_absf > 0.29166667,
+        A_absf > 0.291666657,
         tl.where(
-            A_absf > 0.583333, tl.where(A_absf > 0.8333333, 0b011, 0b010), tl.where(A_absf > 0.4166667, 0b101, 0b100)
+            A_absf > 0.583333313,
+            tl.where(A_absf > 0.833333313, 0b011, 0b010),
+            tl.where(A_absf > 0.416666657, 0b101, 0b100),
         ),
         tl.where(
             A_absf > 0.0859375,
-            tl.where(A_absf > 0.20833333, 0b0111, 0b0110),
-            tl.where(A_absf > 0.00260417, 0b0001, 0b0000),
+            tl.where(A_absf > 0.208333328, 0b0111, 0b0110),
+            tl.where(A_absf > 0.00260416674, 0b0001, 0b0000),
         ),
     )
     quantized = (result ^ sign).to(tl.uint8)
@@ -115,32 +119,34 @@ def quantize_nf4_blockwise_kernel(
     A_normalized = A_reshaped / absmax[:, None]
     A_normalized = tl.clamp(A_normalized, -1.0, 1.0)
 
+    # Thresholds are the largest float32 at or below the exact midpoint of
+    # adjacent codebook values, so comparing normalized inputs picks the nearest code.
     result = tl.where(
-        A_normalized > 0.03979014977812767,
+        A_normalized > 0.0397901498,
         tl.where(
-            A_normalized > 0.3893125355243683,
+            A_normalized > 0.389312536,
             tl.where(
-                A_normalized > 0.6427869200706482,
-                tl.where(A_normalized > 0.8614784181118011, 0b1111, 0b1110),
-                tl.where(A_normalized > 0.5016634166240692, 0b1101, 0b1100),
+                A_normalized > 0.64278692,
+                tl.where(A_normalized > 0.861478388, 0b1111, 0b1110),
+                tl.where(A_normalized > 0.501663387, 0b1101, 0b1100),
             ),
             tl.where(
-                A_normalized > 0.2035212516784668,
-                tl.where(A_normalized > 0.2920137718319893, 0b1011, 0b1010),
-                tl.where(A_normalized > 0.1202552504837513, 0b1001, 0b1000),
+                A_normalized > 0.203521252,
+                tl.where(A_normalized > 0.292013764, 0b1011, 0b1010),
+                tl.where(A_normalized > 0.120255247, 0b1001, 0b1000),
             ),
         ),
         tl.where(
-            A_normalized > -0.33967943489551544,
+            A_normalized > -0.33967945,
             tl.where(
-                A_normalized > -0.13791173323988914,
-                tl.where(A_normalized > -0.045525018125772476, 0b0111, 0b0110),
-                tl.where(A_normalized > -0.23460740596055984, 0b0101, 0b0100),
+                A_normalized > -0.137911737,
+                tl.where(A_normalized > -0.0455250181, 0b0111, 0b0110),
+                tl.where(A_normalized > -0.234607413, 0b0101, 0b0100),
             ),
             tl.where(
-                A_normalized > -0.6106329262256622,
-                tl.where(A_normalized > -0.4599952697753906, 0b0011, 0b0010),
-                tl.where(A_normalized > -0.8480964004993439, 0b0001, 0b0000),
+                A_normalized > -0.610632956,
+                tl.where(A_normalized > -0.45999527, 0b0011, 0b0010),
+                tl.where(A_normalized > -0.84809643, 0b0001, 0b0000),
             ),
         ),
     )
