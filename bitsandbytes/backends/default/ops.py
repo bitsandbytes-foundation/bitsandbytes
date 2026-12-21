@@ -224,10 +224,16 @@ def _(A: torch.Tensor, absmax: torch.Tensor, code: torch.Tensor, blocksize: int,
 
 @cache
 def _get_4bit_quantize_bounds(quant_type: str, device: torch.device):
-    code = _get_4bit_code(quant_type, device)
+    code = _get_4bit_code(quant_type, torch.device("cpu")).double()
     order = torch.argsort(code)
-    midpoints = (code[order[:-1]] + code[order[1:]]) / 2
-    return midpoints, order  # NF4 order is identity (sorted); FP4 needs remap
+    midpoints = (code[order[:-1]] + code[order[1:]]) / 2  # exact
+    # `scaled > bound` has to agree with `scaled > midpoint` for every float32 input:
+    # round each midpoint down to float32 rather than to nearest.
+    bounds = midpoints.float()
+    bounds = torch.where(
+        bounds.double() > midpoints, torch.nextafter(bounds, torch.full_like(bounds, -torch.inf)), bounds
+    )
+    return bounds.to(device), order.to(device)  # NF4 order is identity (sorted); FP4 needs remap
 
 
 def _packed_as_storage(packed: torch.Tensor, quant_storage: torch.dtype) -> torch.Tensor:

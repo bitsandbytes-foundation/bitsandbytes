@@ -674,6 +674,32 @@ class TestQuantize4BitFunctional:
 
     @pytest.mark.parametrize("device", get_available_devices())
     @pytest.mark.parametrize("quant_type", ["fp4", "nf4"])
+    def test_4bit_quantize_nearest_at_midpoints(self, device, quant_type):
+        if device == "hpu" and not is_supported_on_hpu(quant_type, torch.float32):
+            pytest.skip("This configuration is not supported on HPU.")
+
+        blocksize = 32  # Avoids the MPS hub kernel and exercises the shared bounds path.
+        code = F.get_4bit_type(quant_type, device="cpu")
+        values = torch.unique(code.double())  # sorted ascending
+        midpoints = (values[:-1] + values[1:]) / 2
+        # Test the float32 values on both sides of every exact codebook midpoint.
+        nearest_f32 = midpoints.float()
+        down = torch.nextafter(nearest_f32, torch.full_like(nearest_f32, -torch.inf))
+        floors = torch.where(nearest_f32.double() > midpoints, down, nearest_f32)
+        ceils = torch.nextafter(floors, torch.full_like(floors, torch.inf))
+        boundaries = torch.stack([floors, ceils], dim=1).reshape(-1)
+
+        A = torch.zeros(boundaries.numel(), blocksize, dtype=torch.float32)
+        A[:, 0] = 1.0  # absmax 1, so each boundary reaches the quantizer unchanged
+        A[:, 1] = boundaries
+        q, state = F.quantize_4bit(A.to(device), blocksize=blocksize, quant_type=quant_type)
+        dequantized = F.dequantize_4bit(q, state).cpu()[:, 1].double()
+        distances = (boundaries.double()[:, None] - values).abs()
+        actual = (boundaries.double() - dequantized).abs()
+        torch.testing.assert_close(actual, distances.min(dim=1).values, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("device", get_available_devices())
+    @pytest.mark.parametrize("quant_type", ["fp4", "nf4"])
     @pytest.mark.parametrize("blocksize", [32, 64, 128], ids=id_formatter("blocksize"))
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float16], ids=describe_dtype)
     def test_4bit_compressed_stats(self, device, quant_type, blocksize, dtype):
