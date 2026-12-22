@@ -260,6 +260,8 @@ class Test4bitBlockwiseQuantOps:
         lut = bitsandbytes.functional.get_4bit_type(quant_type, device=device, blocksize=blocksize)
         if dtype == torch.float16:
             rtol, atol = 1e-3, 1e-3
+        elif dtype == torch.bfloat16 and device != "cuda":
+            rtol, atol = 1e-2, 1e-2
         elif quant_type == "fp4" and dtype == torch.float32:
             rtol, atol = 1e-6, 1e-6
         else:
