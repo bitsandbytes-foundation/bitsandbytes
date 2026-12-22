@@ -517,6 +517,344 @@ __global__ void
     StoreT(storet).Store(&(out[(DATA_TYPE > 0) ? base_idx * 2 : base_idx]), vals, valid_items_store);
 }
 
+#if BNB_HIP
+// ============================================================================
+// Wave64 GFX9 (CDNA1-4 / GCN5) vectorized blockwise dequantization kernels
+// Eliminates hipcub WarpTranspose LDS round-trip, VGPR spills, uncached LUT
+// loads, and scalar byte/short I/O. Uses ds_bpermute_b32 over a 16-entry FP32
+// LUT held in lanes 0..15 (0 LDS, 0 barriers, 0 spills, 100% coalesced 128-bit
+// stores).
+// ============================================================================
+
+#if defined(__gfx906__) || defined(__gfx908__)
+#define BNB_DEQUANT_WAVE64_MIN_WAVES_PER_EU 10
+#else
+#define BNB_DEQUANT_WAVE64_MIN_WAVES_PER_EU 8
+#endif
+
+static __constant__ float c_nf4_dequant_lut[16] = {
+    -1.0f,                 // 0b0000
+    -0.6961928009986877f,  // 0b0001
+    -0.5250730514526367f,  // 0b0010
+    -0.39491748809814453f, // 0b0011
+    -0.28444138169288635f, // 0b0100
+    -0.18477343022823334f, // 0b0101
+    -0.09105003625154495f, // 0b0110
+    0.0f,                  // 0b0111
+    0.07958029955625534f,  // 0b1000
+    0.16093020141124725f,  // 0b1001
+    0.24611230194568634f,  // 0b1010
+    0.33791524171829224f,  // 0b1011
+    0.44070982933044434f,  // 0b1100
+    0.5626170039176941f,   // 0b1101
+    0.7229568362236023f,   // 0b1110
+    1.0f                   // 0b1111
+};
+
+static __constant__ float c_fp4_dequant_lut[16] = {
+    0.0f,             // 0b0000
+    0.005208333333f,  // 0b0001
+    0.66666667f,      // 0b0010
+    1.0f,             // 0b0011
+    0.33333333f,      // 0b0100
+    0.5f,             // 0b0101
+    0.16666667f,      // 0b0110
+    0.25f,            // 0b0111
+    -0.0f,            // 0b1000 (matches 0.0f * -1.0f in dDequantizeFP4Tree)
+    -0.005208333333f, // 0b1001
+    -0.66666667f,     // 0b1010
+    -1.0f,            // 0b1011
+    -0.33333333f,     // 0b1100
+    -0.5f,            // 0b1101
+    -0.16666667f,     // 0b1110
+    -0.25f            // 0b1111
+};
+
+template <typename T> __device__ __forceinline__ T bnb_cvt_f32_to_T(float x);
+
+template <> __device__ __forceinline__ half bnb_cvt_f32_to_T<half>(float x) { return __float2half(x); }
+
+template <> __device__ __forceinline__ bnb_bfloat16 bnb_cvt_f32_to_T<bnb_bfloat16>(float x) {
+    return __float2bfloat16(x);
+}
+
+template <> __device__ __forceinline__ float bnb_cvt_f32_to_T<float>(float x) { return x; }
+
+// Branchless bit-exact FP32 -> BF16 conversion matching __hip_bfloat16::__float2bfloat16
+// across all bit patterns (including RN-even, Inf, sNaN, qNaN) without EXEC divergence.
+__device__ __forceinline__ uint32_t bnb_f32_to_bf16_u16_branchless(float f) {
+    uint32_t u = __float_as_uint(f);
+    uint32_t r = u + 0x7FFFu + ((u >> 16) & 1u);
+    bool is_exp_ff = (u & 0x7F800000u) == 0x7F800000u;
+    uint32_t nonfinite = ((u & 0xFFFFu) == 0u) ? u : (u | 0x10000u);
+    return (is_exp_ff ? nonfinite : r) >> 16;
+}
+
+template <typename T> __device__ __forceinline__ uint32_t bnb_pack_scaled_pair16(float a, float b, float sc);
+
+template <> __device__ __forceinline__ uint32_t bnb_pack_scaled_pair16<half>(float a, float b, float sc) {
+    __half2 h2 = __halves2half2(__float2half(a * sc), __float2half(b * sc));
+    return *reinterpret_cast<uint32_t*>(&h2);
+}
+
+template <> __device__ __forceinline__ uint32_t bnb_pack_scaled_pair16<bnb_bfloat16>(float a, float b, float sc) {
+    uint32_t lo = bnb_f32_to_bf16_u16_branchless(a * sc);
+    uint32_t hi = bnb_f32_to_bf16_u16_branchless(b * sc);
+    return lo | (hi << 16);
+}
+
+__device__ __forceinline__ float bnb_bperm_lut_f32(uint32_t nibble_x4, int lut_bits) {
+#if defined(__GFX9__)
+    return __int_as_float(__builtin_amdgcn_ds_bpermute(static_cast<int>(nibble_x4), lut_bits));
+#else
+    (void)nibble_x4;
+    return __int_as_float(lut_bits);
+#endif
+}
+
+template <typename T, int DATA_TYPE, int BLK_BYTES_CONST>
+__launch_bounds__(256, BNB_DEQUANT_WAVE64_MIN_WAVES_PER_EU) __global__ void kDequant4bit16Wave64(
+    const unsigned char* __restrict__ A, const float* __restrict__ absmax, T* __restrict__ out,
+    const int blocksize_bytes, const int64_t n
+) {
+#if defined(__GFX9__)
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 63u;
+    const uint32_t wave_id = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(tid >> 6)));
+
+    const uint64_t wave_idx = static_cast<uint64_t>(blockIdx.x) * 4ull + static_cast<uint64_t>(wave_id);
+    const uint64_t wave_byte_base = wave_idx * 256ull;
+    const uint64_t wave_elem_base = wave_byte_base * 2ull;
+    const uint64_t n64 = static_cast<uint64_t>(n);
+
+    const uint32_t blk_shift = (BLK_BYTES_CONST > 0) ? static_cast<uint32_t>(__builtin_ctz(BLK_BYTES_CONST))
+                                                     : static_cast<uint32_t>(31 - __clz(blocksize_bytes));
+
+    // Fast path: wave-uniform check guarantees all 64 lanes are active (EXEC == -1).
+    // 2048 elems/WG, 0 spills, 0 LDS, 100% coalesced 128-bit stores.
+    if (wave_elem_base + 512ull <= n64) {
+        const uint8_t* __restrict__ A_base = A + wave_byte_base;
+        uint8_t* __restrict__ out_base = reinterpret_cast<uint8_t*>(out) + (wave_byte_base * 4ull);
+        const uint8_t* __restrict__ sc_base = reinterpret_cast<const uint8_t*>(absmax + (wave_byte_base >> blk_shift));
+
+        const uint32_t lane_a_off = lane << 2;
+        const uint32_t lane_out_off = lane << 4;
+        const uint32_t lane_sc_off = ((lane << 2) >> blk_shift) << 2;
+
+        const uint32_t q = *reinterpret_cast<const uint32_t*>(A_base + lane_a_off);
+        const float sc = *reinterpret_cast<const float*>(sc_base + lane_sc_off);
+
+        // Load 16-entry FP32 LUT in parallel with HBM loads (all 64 lanes active)
+        const int lut_bits =
+            __float_as_int((DATA_TYPE == NF4) ? c_nf4_dequant_lut[lane & 15u] : c_fp4_dequant_lut[lane & 15u]);
+
+        // High nibble -> even element (low half), low nibble -> odd element (high half)
+        const float f0 = bnb_bperm_lut_f32((q >> 2) & 0x3Cu, lut_bits);
+        const float f1 = bnb_bperm_lut_f32((q << 2) & 0x3Cu, lut_bits);
+        const float f2 = bnb_bperm_lut_f32((q >> 10) & 0x3Cu, lut_bits);
+        const float f3 = bnb_bperm_lut_f32((q >> 6) & 0x3Cu, lut_bits);
+        const float f4 = bnb_bperm_lut_f32((q >> 18) & 0x3Cu, lut_bits);
+        const float f5 = bnb_bperm_lut_f32((q >> 14) & 0x3Cu, lut_bits);
+        const float f6 = bnb_bperm_lut_f32((q >> 26) & 0x3Cu, lut_bits);
+        const float f7 = bnb_bperm_lut_f32((q >> 22) & 0x3Cu, lut_bits);
+
+        uint4 out_vec;
+        out_vec.x = bnb_pack_scaled_pair16<T>(f0, f1, sc);
+        out_vec.y = bnb_pack_scaled_pair16<T>(f2, f3, sc);
+        out_vec.z = bnb_pack_scaled_pair16<T>(f4, f5, sc);
+        out_vec.w = bnb_pack_scaled_pair16<T>(f6, f7, sc);
+
+        *reinterpret_cast<uint4*>(out_base + lane_out_off) = out_vec;
+        return;
+    }
+
+    if (wave_elem_base >= n64)
+        return;
+
+    const float* lut_ptr = (DATA_TYPE == NF4) ? c_nf4_dequant_lut : c_fp4_dequant_lut;
+    const uint64_t byte0 = wave_byte_base + static_cast<uint64_t>(lane) * 4ull;
+#pragma nounroll
+    for (uint64_t b = 0; b < 4ull; ++b) {
+        const uint64_t bi = byte0 + b;
+        const uint64_t e0 = bi * 2ull;
+        if (e0 < n64) {
+            const uint8_t qbyte = A[bi];
+            const float sc = absmax[bi >> blk_shift];
+            out[e0] = bnb_cvt_f32_to_T<T>(lut_ptr[qbyte >> 4] * sc);
+            if (e0 + 1ull < n64) {
+                out[e0 + 1ull] = bnb_cvt_f32_to_T<T>(lut_ptr[qbyte & 0xFu] * sc);
+            }
+        }
+    }
+#endif
+}
+
+template <int DATA_TYPE, int BLK_BYTES_CONST>
+__launch_bounds__(256, BNB_DEQUANT_WAVE64_MIN_WAVES_PER_EU) __global__ void kDequant4bit32Wave64(
+    const unsigned char* __restrict__ A, const float* __restrict__ absmax, float* __restrict__ out,
+    const int blocksize_bytes, const int64_t n
+) {
+#if defined(__GFX9__)
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 63u;
+    const uint32_t wave_id = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(tid >> 6)));
+
+    const uint64_t wave_idx = static_cast<uint64_t>(blockIdx.x) * 4ull + static_cast<uint64_t>(wave_id);
+    const uint64_t wave_byte_base = wave_idx * 128ull; // 64 lanes * 2 bytes = 128 bytes -> 256 floats (1024B)
+    const uint64_t wave_elem_base = wave_byte_base * 2ull;
+    const uint64_t n64 = static_cast<uint64_t>(n);
+
+    const uint32_t blk_shift = (BLK_BYTES_CONST > 0) ? static_cast<uint32_t>(__builtin_ctz(BLK_BYTES_CONST))
+                                                     : static_cast<uint32_t>(31 - __clz(blocksize_bytes));
+
+    if (wave_elem_base + 256ull <= n64) {
+        const uint8_t* __restrict__ A_base = A + wave_byte_base;
+        uint8_t* __restrict__ out_base = reinterpret_cast<uint8_t*>(out) + (wave_elem_base * 4ull);
+        const uint8_t* __restrict__ sc_base = reinterpret_cast<const uint8_t*>(absmax + (wave_byte_base >> blk_shift));
+
+        const uint32_t lane_a_off = lane << 1;
+        const uint32_t lane_out_off = lane << 4;
+        const uint32_t lane_sc_off = ((lane << 1) >> blk_shift) << 2;
+
+        const uint32_t q = *reinterpret_cast<const uint16_t*>(A_base + lane_a_off);
+        const float sc = *reinterpret_cast<const float*>(sc_base + lane_sc_off);
+
+        const int lut_bits =
+            __float_as_int((DATA_TYPE == NF4) ? c_nf4_dequant_lut[lane & 15u] : c_fp4_dequant_lut[lane & 15u]);
+
+        float4 out_vec;
+        out_vec.x = bnb_bperm_lut_f32((q >> 2) & 0x3Cu, lut_bits) * sc;
+        out_vec.y = bnb_bperm_lut_f32((q << 2) & 0x3Cu, lut_bits) * sc;
+        out_vec.z = bnb_bperm_lut_f32((q >> 10) & 0x3Cu, lut_bits) * sc;
+        out_vec.w = bnb_bperm_lut_f32((q >> 6) & 0x3Cu, lut_bits) * sc;
+
+        *reinterpret_cast<float4*>(out_base + lane_out_off) = out_vec;
+        return;
+    }
+
+    if (wave_elem_base >= n64)
+        return;
+
+    const float* lut_ptr = (DATA_TYPE == NF4) ? c_nf4_dequant_lut : c_fp4_dequant_lut;
+    const uint64_t byte0 = wave_byte_base + static_cast<uint64_t>(lane) * 2ull;
+#pragma nounroll
+    for (uint64_t b = 0; b < 2ull; ++b) {
+        const uint64_t bi = byte0 + b;
+        const uint64_t e0 = bi * 2ull;
+        if (e0 < n64) {
+            const uint8_t qbyte = A[bi];
+            const float sc = absmax[bi >> blk_shift];
+            out[e0] = lut_ptr[qbyte >> 4] * sc;
+            if (e0 + 1ull < n64) {
+                out[e0 + 1ull] = lut_ptr[qbyte & 0xFu] * sc;
+            }
+        }
+    }
+#endif
+}
+
+__launch_bounds__(256, BNB_DEQUANT_WAVE64_MIN_WAVES_PER_EU) __global__ void kDequant8bit32Wave64(
+    const float* __restrict__ code, const unsigned char* __restrict__ A, const float* __restrict__ absmax,
+    float* __restrict__ out, const int blocksize, const int64_t n
+) {
+#if defined(__GFX9__)
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 63u;
+    const uint32_t wave_id = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(tid >> 6)));
+
+    const uint64_t wave_elem_base =
+        (static_cast<uint64_t>(blockIdx.x) * 4ull + static_cast<uint64_t>(wave_id)) * 256ull;
+    const uint64_t n64 = static_cast<uint64_t>(n);
+    const uint32_t blk_shift = static_cast<uint32_t>(31 - __clz(blocksize));
+
+    if (wave_elem_base + 256ull <= n64) {
+        const uint8_t* __restrict__ A_base = A + wave_elem_base;
+        uint8_t* __restrict__ out_base = reinterpret_cast<uint8_t*>(out) + (wave_elem_base * 4ull);
+        const uint8_t* __restrict__ sc_base = reinterpret_cast<const uint8_t*>(absmax + (wave_elem_base >> blk_shift));
+
+        const uint32_t lane_a_off = lane << 2;
+        const uint32_t lane_out_off = lane << 4;
+        const uint32_t lane_sc_off = ((lane << 2) >> blk_shift) << 2;
+
+        const uint32_t q = *reinterpret_cast<const uint32_t*>(A_base + lane_a_off);
+        const float sc = *reinterpret_cast<const float*>(sc_base + lane_sc_off);
+
+        float4 out_vec;
+        out_vec.x = code[q & 0xFFu] * sc;
+        out_vec.y = code[(q >> 8) & 0xFFu] * sc;
+        out_vec.z = code[(q >> 16) & 0xFFu] * sc;
+        out_vec.w = code[(q >> 24)] * sc;
+        *reinterpret_cast<float4*>(out_base + lane_out_off) = out_vec;
+        return;
+    }
+
+    if (wave_elem_base >= n64)
+        return;
+
+    const uint64_t elem0 = wave_elem_base + static_cast<uint64_t>(lane) * 4ull;
+#pragma nounroll
+    for (uint64_t b = 0; b < 4ull; ++b) {
+        const uint64_t ei = elem0 + b;
+        if (ei < n64) {
+            out[ei] = code[A[ei]] * absmax[ei >> blk_shift];
+        }
+    }
+#endif
+}
+
+template <typename T>
+__launch_bounds__(256, BNB_DEQUANT_WAVE64_MIN_WAVES_PER_EU) __global__ void kDequant8bit16Wave64(
+    const float* __restrict__ code, const unsigned char* __restrict__ A, const float* __restrict__ absmax,
+    T* __restrict__ out, const int blocksize, const int64_t n
+) {
+#if defined(__GFX9__)
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 63u;
+    const uint32_t wave_id = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(tid >> 6)));
+
+    const uint64_t wave_elem_base =
+        (static_cast<uint64_t>(blockIdx.x) * 4ull + static_cast<uint64_t>(wave_id)) * 512ull;
+    const uint64_t n64 = static_cast<uint64_t>(n);
+    const uint32_t blk_shift = static_cast<uint32_t>(31 - __clz(blocksize));
+
+    if (wave_elem_base + 512ull <= n64) {
+        const uint8_t* __restrict__ A_base = A + wave_elem_base;
+        uint8_t* __restrict__ out_base = reinterpret_cast<uint8_t*>(out) + (wave_elem_base * 2ull);
+        const uint8_t* __restrict__ sc_base = reinterpret_cast<const uint8_t*>(absmax + (wave_elem_base >> blk_shift));
+
+        const uint32_t lane_a_off = lane << 3;
+        const uint32_t lane_out_off = lane << 4;
+        const uint32_t lane_sc_off = ((lane << 3) >> blk_shift) << 2;
+
+        const uint64_t q64 = *reinterpret_cast<const uint64_t*>(A_base + lane_a_off);
+        const uint32_t q0 = static_cast<uint32_t>(q64);
+        const uint32_t q1 = static_cast<uint32_t>(q64 >> 32);
+        const float sc = *reinterpret_cast<const float*>(sc_base + lane_sc_off);
+
+        uint4 out_vec;
+        out_vec.x = bnb_pack_scaled_pair16<T>(code[q0 & 0xFFu], code[(q0 >> 8) & 0xFFu], sc);
+        out_vec.y = bnb_pack_scaled_pair16<T>(code[(q0 >> 16) & 0xFFu], code[(q0 >> 24)], sc);
+        out_vec.z = bnb_pack_scaled_pair16<T>(code[q1 & 0xFFu], code[(q1 >> 8) & 0xFFu], sc);
+        out_vec.w = bnb_pack_scaled_pair16<T>(code[(q1 >> 16) & 0xFFu], code[(q1 >> 24)], sc);
+        *reinterpret_cast<uint4*>(out_base + lane_out_off) = out_vec;
+        return;
+    }
+
+    if (wave_elem_base >= n64)
+        return;
+
+    const uint64_t elem0 = wave_elem_base + static_cast<uint64_t>(lane) * 8ull;
+#pragma nounroll
+    for (uint64_t b = 0; b < 8ull; ++b) {
+        const uint64_t ei = elem0 + b;
+        if (ei < n64) {
+            out[ei] = bnb_cvt_f32_to_T<T>(code[A[ei]] * absmax[ei >> blk_shift]);
+        }
+    }
+#endif
+}
+#endif // BNB_HIP
+
 template <typename T, int OPTIMIZER, int BLOCK_SIZE, int NUM_VALS>
 __launch_bounds__(BLOCK_SIZE / NUM_VALS, 1) __global__ void kPreconditionOptimizer32bit2State(
     T* g, T* p, float* state1, float* state2, float* unorm, const float beta1, const float beta2, const float eps,
@@ -1818,6 +2156,41 @@ template __global__ void kDequantizeBlockwise<bnb_bfloat16, 512, 64, 8, General8
 template __global__ void kDequantizeBlockwise<bnb_bfloat16, 512, 64, 8, NF4>(
     float* code, unsigned char* A, float* absmax, bnb_bfloat16* out, const int blocksize, const int64_t n
 );
+
+#if BNB_HIP
+#define MAKE_kDequant4bit16Wave64(dtype, dt, blk)                                                                      \
+    template __global__ void kDequant4bit16Wave64<dtype, dt, blk>(                                                     \
+        const unsigned char* __restrict__, const float* __restrict__, dtype* __restrict__, const int, const int64_t    \
+    )
+
+MAKE_kDequant4bit16Wave64(half, NF4, 32);
+MAKE_kDequant4bit16Wave64(half, NF4, 0);
+MAKE_kDequant4bit16Wave64(half, FP4, 32);
+MAKE_kDequant4bit16Wave64(half, FP4, 0);
+MAKE_kDequant4bit16Wave64(bnb_bfloat16, NF4, 32);
+MAKE_kDequant4bit16Wave64(bnb_bfloat16, NF4, 0);
+MAKE_kDequant4bit16Wave64(bnb_bfloat16, FP4, 32);
+MAKE_kDequant4bit16Wave64(bnb_bfloat16, FP4, 0);
+
+#define MAKE_kDequant4bit32Wave64(dt, blk)                                                                             \
+    template __global__ void kDequant4bit32Wave64<dt, blk>(                                                            \
+        const unsigned char* __restrict__, const float* __restrict__, float* __restrict__, const int, const int64_t    \
+    )
+
+MAKE_kDequant4bit32Wave64(NF4, 32);
+MAKE_kDequant4bit32Wave64(NF4, 0);
+MAKE_kDequant4bit32Wave64(FP4, 32);
+MAKE_kDequant4bit32Wave64(FP4, 0);
+
+template __global__ void kDequant8bit16Wave64<half>(
+    const float* __restrict__, const unsigned char* __restrict__, const float* __restrict__, half* __restrict__,
+    const int, const int64_t
+);
+template __global__ void kDequant8bit16Wave64<bnb_bfloat16>(
+    const float* __restrict__, const unsigned char* __restrict__, const float* __restrict__, bnb_bfloat16* __restrict__,
+    const int, const int64_t
+);
+#endif // BNB_HIP
 
 #define MAKE_OptimizerStatic8bit2StateBlockwise(oname, gtype, block_size, num_per_thread)                              \
     template __global__ void kOptimizerStatic8bit2StateBlockwise<gtype, oname, block_size, num_per_thread>(            \

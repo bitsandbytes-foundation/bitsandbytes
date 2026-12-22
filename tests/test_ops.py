@@ -133,6 +133,36 @@ class TestInt8BlockwiseQuantOps:
 
         opcheck(torch.ops.bitsandbytes.dequantize_blockwise.default, (A, absmax, code, blocksize, dtype))
 
+    @pytest.mark.parametrize("device", get_available_devices(no_cpu=True))
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=id_formatter("dtype"))
+    @pytest.mark.parametrize("blocksize", [64, 128, 256, 512, 1024, 2048, 4096])
+    def test_dequantize_blockwise_tail_and_alignment(self, device, dtype, blocksize):
+        code = bitsandbytes.functional.create_dynamic_map().to(device, dtype=torch.float32)
+        rtol, atol = (1e-3, 1e-5) if dtype == torch.float16 else (0.0, 0.0)
+
+        for n in (1, 7, 63, 255, 257, 511, 513, 1023, 1025, 2047, 2049, 4099):
+            blocks = -(n // -blocksize)
+            A = torch.randint(0, 256, (n,), dtype=torch.uint8, device=device)
+            absmax = torch.randn((blocks,), device=device, dtype=torch.float32)
+
+            out = torch.ops.bitsandbytes.dequantize_blockwise.default(A, absmax, code, blocksize, dtype)
+            scales = absmax.repeat_interleave(blocksize)[:n]
+            ref = (code[A.to(torch.int64)] * scales).to(dtype)
+            torch.testing.assert_close(out, ref, rtol=rtol, atol=atol)
+
+            # Exercise unaligned input/output fallback on CUDA/ROCm and verify bit-exact parity
+            if device == "cuda":
+                A_buf = torch.empty((n + 16,), dtype=torch.uint8, device=device)
+                A_unaligned = A_buf[1 : 1 + n]
+                A_unaligned.copy_(A)
+                out_buf = torch.empty((n + 16,), dtype=dtype, device=device)
+                out_unaligned = out_buf[1 : 1 + n]
+
+                torch.ops.bitsandbytes.dequantize_blockwise.out(
+                    A_unaligned, absmax, code, blocksize, dtype, out=out_unaligned
+                )
+                assert torch.equal(out, out_unaligned)
+
 
 class Test4bitBlockwiseQuantOps:
     @pytest.mark.parametrize("device", get_available_devices())
@@ -218,6 +248,54 @@ class Test4bitBlockwiseQuantOps:
             torch.ops.bitsandbytes.dequantize_4bit.default,
             (A, absmax, blocksize, quant_type, shape, dtype),
         )
+
+    @pytest.mark.parametrize("device", get_available_devices(no_cpu=True))
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=id_formatter("dtype"))
+    @pytest.mark.parametrize("quant_type", ["fp4", "nf4"])
+    @pytest.mark.parametrize("blocksize", [32, 64, 128, 256, 512, 1024, 2048, 4096])
+    def test_dequantize_4bit_tail_and_alignment(self, device, dtype, quant_type, blocksize):
+        if device == "hpu" and not is_supported_on_hpu(quant_type, dtype, torch.uint8):
+            pytest.skip("This configuration is not supported on HPU.")
+
+        lut = bitsandbytes.functional.get_4bit_type(quant_type, device=device, blocksize=blocksize)
+        if dtype == torch.float16:
+            rtol, atol = 1e-3, 1e-3
+        elif dtype == torch.bfloat16 and device != "cuda":
+            rtol, atol = 1e-2, 1e-2
+        elif quant_type == "fp4" and dtype == torch.float32:
+            rtol, atol = 1e-6, 1e-6
+        else:
+            rtol, atol = 0.0, 0.0
+
+        def ref_dequant(A_u8, absmax, n):
+            hi = (A_u8 >> 4).to(torch.int64)
+            lo = (A_u8 & 0x0F).to(torch.int64)
+            nibbles = torch.stack((hi, lo), dim=1).reshape(-1)[:n]
+            scales = absmax.repeat_interleave(blocksize)[:n]
+            return (lut[nibbles] * scales).to(dtype)
+
+        for n in (1, 7, 63, 255, 257, 511, 513, 1023, 1025, 2047, 2049, 4099):
+            blocks = -(n // -blocksize)
+            packed_len = (n + 1) // 2
+            A = torch.randint(0, 256, (packed_len,), dtype=torch.uint8, device=device)
+            absmax = torch.randn((blocks,), dtype=torch.float32, device=device)
+
+            out = torch.ops.bitsandbytes.dequantize_4bit.default(A, absmax, blocksize, quant_type, (n,), dtype)
+            ref = ref_dequant(A, absmax, n)
+            torch.testing.assert_close(out, ref, rtol=rtol, atol=atol)
+
+            # Exercise unaligned input/output fallback on CUDA/ROCm and verify bit-exact parity
+            if device == "cuda":
+                A_buf = torch.empty((packed_len + 16,), dtype=torch.uint8, device=device)
+                A_unaligned = A_buf[1 : 1 + packed_len]
+                A_unaligned.copy_(A)
+                out_buf = torch.empty((n + 16,), dtype=dtype, device=device)
+                out_unaligned = out_buf[1 : 1 + n]
+
+                torch.ops.bitsandbytes.dequantize_4bit.out(
+                    A_unaligned, absmax, blocksize, quant_type, (n,), dtype, out=out_unaligned
+                )
+                assert torch.equal(out, out_unaligned)
 
     @pytest.mark.parametrize("device", get_available_devices())
     @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=id_formatter("dtype"))

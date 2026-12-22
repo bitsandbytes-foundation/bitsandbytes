@@ -23,6 +23,31 @@ template <typename T, int BLOCK_SIZE, int THREADS, int NUM_PER_TH, int DATA_TYPE
 __global__ void
     kDequantizeBlockwise(float* code, unsigned char* A, float* absmax, T* out, const int blocksize, const int64_t n);
 
+#if BNB_HIP
+template <typename T, int DATA_TYPE, int BLK_BYTES_CONST>
+__global__ void kDequant4bit16Wave64(
+    const unsigned char* __restrict__ A, const float* __restrict__ absmax, T* __restrict__ out,
+    const int blocksize_bytes, const int64_t n
+);
+
+template <int DATA_TYPE, int BLK_BYTES_CONST>
+__global__ void kDequant4bit32Wave64(
+    const unsigned char* __restrict__ A, const float* __restrict__ absmax, float* __restrict__ out,
+    const int blocksize_bytes, const int64_t n
+);
+
+__global__ void kDequant8bit32Wave64(
+    const float* __restrict__ code, const unsigned char* __restrict__ A, const float* __restrict__ absmax,
+    float* __restrict__ out, const int blocksize, const int64_t n
+);
+
+template <typename T>
+__global__ void kDequant8bit16Wave64(
+    const float* __restrict__ code, const unsigned char* __restrict__ A, const float* __restrict__ absmax,
+    T* __restrict__ out, const int blocksize, const int64_t n
+);
+#endif
+
 template <typename T, int OPTIMIZER, int BLOCK_SIZE, int NUM_VALS>
 __global__ void kPreconditionOptimizer32bit2State(
     T* g, T* p, float* state1, float* state2, float* unorm, const float beta1, const float beta2, const float eps,

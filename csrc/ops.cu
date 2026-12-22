@@ -12,6 +12,7 @@
 
 #if BNB_HIP
 #include <atomic>
+#include <cstdint>
 #include <hip/hip_runtime.h>
 #include <map>
 #include <mutex>
@@ -31,6 +32,31 @@ static int bnb_host_warp_size() {
         warp_size.store(ws, std::memory_order_relaxed);
     }
     return ws;
+}
+
+// Per-device check for Wave64 GFX9 (CDNA1-4 / GCN5) so mixed RDNA+CDNA hosts
+// never dispatch Wave64 GFX9 kernels onto Wave32 (RDNA / CDNA5) devices.
+static bool bnb_is_gfx9_wave64_device() {
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0)
+        return false;
+
+    constexpr int kMaxCachedDevices = 64;
+    static std::atomic<int8_t> cached[kMaxCachedDevices]{};
+    if (dev < kMaxCachedDevices) {
+        int8_t v = cached[dev].load(std::memory_order_relaxed);
+        if (v != 0)
+            return v > 0;
+    }
+
+    int ws = 0;
+    int major = 0;
+    bool ok = (hipDeviceGetAttribute(&ws, hipDeviceAttributeWarpSize, dev) == hipSuccess) &&
+              (hipDeviceGetAttribute(&major, hipDeviceAttributeComputeCapabilityMajor, dev) == hipSuccess) &&
+              (ws == 64) && (major == 9);
+    if (dev < kMaxCachedDevices)
+        cached[dev].store(ok ? 1 : -1, std::memory_order_relaxed);
+    return ok;
 }
 #else
 static constexpr int bnb_host_warp_size() { return 32; }
@@ -83,6 +109,60 @@ template <typename T, int DATA_TYPE>
 void dequantizeBlockwise(
     float* code, unsigned char* A, float* absmax, T* out, int blocksize, const int64_t n, bnb_stream_t stream
 ) {
+#if BNB_HIP
+    // Wave64 GFX9 (CDNA1-4 / GCN5) vectorized fast path: 0 LDS, 0 spills,
+    // 100% coalesced 128-bit stores (L2-warm for downstream GEMM).
+    if (n > 0 && bnb_is_gfx9_wave64_device() && blocksize > 0 && (blocksize & (blocksize - 1)) == 0 &&
+        ((reinterpret_cast<uintptr_t>(out) & 15) == 0)) {
+        constexpr int64_t kMaxGrid = std::numeric_limits<int>::max();
+        if constexpr (DATA_TYPE > 0) {
+            const int blk_bytes = blocksize >> 1;
+            if constexpr (std::is_same_v<T, half> || std::is_same_v<T, bnb_bfloat16>) {
+                const int64_t grid64 = (n + 2047) / 2048;
+                if (blocksize >= 8 && ((reinterpret_cast<uintptr_t>(A) & 3) == 0) && grid64 <= kMaxGrid) {
+                    const int grid = static_cast<int>(grid64);
+                    if (blocksize == 64)
+                        kDequant4bit16Wave64<T, DATA_TYPE, 32><<<grid, 256, 0, stream>>>(A, absmax, out, blk_bytes, n);
+                    else
+                        kDequant4bit16Wave64<T, DATA_TYPE, 0><<<grid, 256, 0, stream>>>(A, absmax, out, blk_bytes, n);
+                    BNB_CHECK_RETURN(BNB_PEEK_LAST_ERROR());
+                    return;
+                }
+            } else if constexpr (std::is_same_v<T, float>) {
+                const int64_t grid64 = (n + 1023) / 1024;
+                if (blocksize >= 4 && ((reinterpret_cast<uintptr_t>(A) & 1) == 0) && grid64 <= kMaxGrid) {
+                    const int grid = static_cast<int>(grid64);
+                    if (blocksize == 64)
+                        kDequant4bit32Wave64<DATA_TYPE, 32><<<grid, 256, 0, stream>>>(A, absmax, out, blk_bytes, n);
+                    else
+                        kDequant4bit32Wave64<DATA_TYPE, 0><<<grid, 256, 0, stream>>>(A, absmax, out, blk_bytes, n);
+                    BNB_CHECK_RETURN(BNB_PEEK_LAST_ERROR());
+                    return;
+                }
+            }
+        } else {
+            // General8bit (e.g., nested absmax uint8 -> fp32)
+            if constexpr (std::is_same_v<T, float>) {
+                const int64_t grid64 = (n + 1023) / 1024;
+                if (blocksize >= 4 && ((reinterpret_cast<uintptr_t>(A) & 3) == 0) && grid64 <= kMaxGrid) {
+                    const int grid = static_cast<int>(grid64);
+                    kDequant8bit32Wave64<<<grid, 256, 0, stream>>>(code, A, absmax, out, blocksize, n);
+                    BNB_CHECK_RETURN(BNB_PEEK_LAST_ERROR());
+                    return;
+                }
+            } else if constexpr (std::is_same_v<T, half> || std::is_same_v<T, bnb_bfloat16>) {
+                const int64_t grid64 = (n + 2047) / 2048;
+                if (blocksize >= 8 && ((reinterpret_cast<uintptr_t>(A) & 7) == 0) && grid64 <= kMaxGrid) {
+                    const int grid = static_cast<int>(grid64);
+                    kDequant8bit16Wave64<T><<<grid, 256, 0, stream>>>(code, A, absmax, out, blocksize, n);
+                    BNB_CHECK_RETURN(BNB_PEEK_LAST_ERROR());
+                    return;
+                }
+            }
+        }
+    }
+#endif
+
     constexpr int tile_size = (DATA_TYPE > 0) ? 1024 : 512;
 
     const int grid_blocks = static_cast<int>((n + tile_size - 1) / tile_size);
