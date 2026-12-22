@@ -140,9 +140,11 @@ template <int P> __device__ __forceinline__ void split_bf16(float x, uint32_t (&
 // Add the value held by the lane 16 positions away (the other half-wave).
 __device__ __forceinline__ float half_wave_sum(float v) {
 #if BNB_WMMA_DEVICE_ARCH == 11
-    const uint32_t other = __builtin_amdgcn_permlanex16(
+    uint32_t other = __builtin_amdgcn_permlanex16(
         __builtin_bit_cast(uint32_t, v), __builtin_bit_cast(uint32_t, v), 0x76543210u, 0xfedcba98u, false, false
     );
+    // Keeps clang < 21 from sinking the permlanex16 into a branch where the other half-wave is inactive.
+    asm volatile("" : "+v"(other));
     return v + __builtin_bit_cast(float, other);
 #else
     return v;
