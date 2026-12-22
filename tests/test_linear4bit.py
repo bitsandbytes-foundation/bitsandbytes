@@ -192,6 +192,50 @@ def test_linear_serialization(
         assert size_ratio < target_compression, ratio_error_msg
 
 
+@pytest.mark.parametrize("quant_type", ["nf4", "fp4"])
+@pytest.mark.parametrize("compress_statistics", TRUE_FALSE, ids=id_formatter("compress_statistics"))
+def test_linear4bit_cpu_packed_checkpoint_scales(quant_type, compress_statistics):
+    # Two scale blocks per row make a missing inverse transpose visible.
+    layer = bnb.nn.Linear4bit(128, 32, bias=False, quant_type=quant_type, compress_statistics=compress_statistics).to(
+        "cpu"
+    )
+    expected = {key: tensor.clone() for key, tensor in layer.state_dict().items()}
+
+    for _ in range(2):
+        # Exercise the layout change on any CPU without requiring AVX512 BF16.
+        layer.weight.data, layer.weight.quant_state = bnb.functional._convert_weight_packed_for_cpu(
+            layer.weight.data, layer.weight.quant_state
+        )
+        actual = layer.state_dict()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("compress_statistics", TRUE_FALSE, ids=id_formatter("compress_statistics"))
+@pytest.mark.parametrize("when", ["train", "eval_with_grad", "before_backward"])
+def test_linear4bit_cpu_packing_preserves_input_gradients(monkeypatch, compress_statistics, when):
+    layer = bnb.nn.Linear4bit(128, 32, bias=False, quant_type="nf4", compress_statistics=compress_statistics).to("cpu")
+    x = torch.randn(3, 128, requires_grad=True)
+    grad = torch.randn(3, 32)
+    expected = layer(x)
+    (expected_grad,) = torch.autograd.grad(expected, x, grad)
+
+    if when == "before_backward":
+        actual = layer(x)
+    # Exercise the real layout change without needing an AVX512 BF16 kernel.
+    with torch.inference_mode(), monkeypatch.context() as patch:
+        patch.setattr(layer, "support_avx512bf16_for_cpu", True)
+        patch.setattr(bnb, "matmul_4bit", lambda *args, **kwargs: torch.zeros_like(grad))
+        layer.eval()(x.detach())
+    assert layer.weight.quant_state.packing_format_for_cpu
+
+    if when != "before_backward":
+        layer.train(when == "train")
+        actual = layer(x)
+    (actual_grad,) = torch.autograd.grad(actual, x, grad)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("device", get_available_devices())
 @pytest.mark.parametrize("quant_type", ["nf4", "fp4"])
 @pytest.mark.parametrize("blocksize", [32, 64, 128])

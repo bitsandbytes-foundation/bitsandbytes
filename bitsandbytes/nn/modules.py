@@ -590,17 +590,20 @@ class Linear4bit(nn.Linear):
                     "Input type into Linear4bit is torch.float16, but bnb_4bit_compute_dtype=torch.float32 (default). This will lead to slow inference or training speed.",
                 )
 
-    def _save_to_state_dict(self, destination, prefix, keep_vars):
-        """
-        save weight and bias,
-        then fill state_dict with components of quant_state
-        """
+    def _unpack_cpu_weight(self):
         if getattr(self.weight, "quant_state", None) is not None and getattr(
             self.weight.quant_state, "packing_format_for_cpu", False
         ):
             self.weight.data, self.weight.quant_state = _convert_weight_packed_for_cpu_inverse(
                 self.weight.data, self.weight.quant_state
             )
+
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        """
+        save weight and bias,
+        then fill state_dict with components of quant_state
+        """
+        self._unpack_cpu_weight()
         super()._save_to_state_dict(destination, prefix, keep_vars)  # saving weight and bias
         if getattr(self.weight, "quant_state", None) is not None:
             for k, v in self.weight.quant_state.as_dict(packed=True).items():
@@ -608,6 +611,9 @@ class Linear4bit(nn.Linear):
 
     def forward(self, x: torch.Tensor):
         fix_4bit_weight_quant_state_from_module(self)
+        # An earlier inference pass may have selected the forward-only CPU kernel.
+        if x.device.type == "cpu" and (self.training or x.requires_grad):
+            self._unpack_cpu_weight()
         quant_state = self.weight.quant_state
 
         if (
@@ -617,7 +623,10 @@ class Linear4bit(nn.Linear):
             and x.requires_grad == False
             and not getattr(quant_state, "packing_format_for_cpu", False)
         ):
-            self.weight.data, quant_state = _convert_weight_packed_for_cpu(self.weight.data, quant_state)
+            # A pending backward may still need the original layout. Packing
+            # replaces fields on QuantState, so share its tensors but not the state.
+            self.weight.data, quant_state = _convert_weight_packed_for_cpu(self.weight.data, copy.copy(quant_state))
+            self.weight.quant_state = self.quant_state = quant_state
 
         if not self.compute_type_is_set:
             self.set_compute_type(x)
