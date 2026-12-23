@@ -62,6 +62,10 @@ str2optimizers["ademamix_scheduled"] = (
     lambda pxx: bnb.optim.ademamix._ReferenceAdEMAMix(pxx, t_alpha=k, t_beta3=k),
     lambda pxx: bnb.optim.AdEMAMix(pxx, t_alpha=k, t_beta3=k),
 )
+str2optimizers["ademamix_scheduled_beta1_zero"] = (
+    lambda pxx: bnb.optim.ademamix._ReferenceAdEMAMix(pxx, betas=(0.0, 0.999, 0.9999), t_alpha=k, t_beta3=k),
+    lambda pxx: bnb.optim.AdEMAMix(pxx, betas=(0.0, 0.999, 0.9999), t_alpha=k, t_beta3=k),
+)
 str2optimizers["paged_ademamix_scheduled"] = (
     lambda pxx: bnb.optim.ademamix._ReferenceAdEMAMix(pxx, t_alpha=k, t_beta3=k),
     lambda pxx: bnb.optim.PagedAdEMAMix(pxx, t_alpha=k, t_beta3=k),
@@ -69,6 +73,10 @@ str2optimizers["paged_ademamix_scheduled"] = (
 str2optimizers["ademamix8bit_blockwise_scheduled"] = (
     lambda pxx: bnb.optim.ademamix._ReferenceAdEMAMix(pxx, t_alpha=100, t_beta3=100),
     lambda pxx: bnb.optim.AdEMAMix8bit(pxx, t_alpha=100, t_beta3=100),
+)
+str2optimizers["ademamix8bit_blockwise_scheduled_beta1_zero"] = (
+    lambda pxx: bnb.optim.ademamix._ReferenceAdEMAMix(pxx, betas=(0.0, 0.999, 0.9999), t_alpha=100, t_beta3=100),
+    lambda pxx: bnb.optim.AdEMAMix8bit(pxx, betas=(0.0, 0.999, 0.9999), t_alpha=100, t_beta3=100),
 )
 str2optimizers["paged_ademamix8bit_blockwise_scheduled"] = (
     lambda pxx: bnb.optim.ademamix._ReferenceAdEMAMix(pxx, t_alpha=100, t_beta3=100),
@@ -133,8 +141,13 @@ str2statenames["lion8bit_blockwise"] = [("exp_avg", "state1", "qmap1", "absmax1"
 str2statenames["paged_lion8bit_blockwise"] = [("exp_avg", "state1", "qmap1", "absmax1")]
 
 str2statenames["ademamix"] = str2statenames["ademamix_scheduled"] = [("m1_m2", "state1"), ("nu", "state2")]
+str2statenames["ademamix_scheduled_beta1_zero"] = [("m1_m2", "state1"), ("nu", "state2")]
 str2statenames["paged_ademamix"] = str2statenames["paged_ademamix_scheduled"] = [("m1_m2", "state1"), ("nu", "state2")]
 str2statenames["ademamix8bit_blockwise"] = str2statenames["ademamix8bit_blockwise_scheduled"] = [
+    ("m1_m2", "state1", "qmap1", "absmax1"),
+    ("nu", "state2", "qmap2", "absmax2"),
+]
+str2statenames["ademamix8bit_blockwise_scheduled_beta1_zero"] = [
     ("m1_m2", "state1", "qmap1", "absmax1"),
     ("nu", "state2", "qmap2", "absmax2"),
 ]
@@ -154,6 +167,7 @@ optimizer_names_32bit = [
     "paged_lion",
     "ademamix",
     "ademamix_scheduled",
+    "ademamix_scheduled_beta1_zero",
     "paged_ademamix",
     "paged_ademamix_scheduled",
 ]
@@ -521,6 +535,7 @@ optimizer_names_8bit = [
     "rmsprop8bit_blockwise",
     "ademamix8bit_blockwise",
     "ademamix8bit_blockwise_scheduled",
+    "ademamix8bit_blockwise_scheduled_beta1_zero",
 ]
 
 
@@ -826,6 +841,15 @@ def test_ademamix_state_dict_no_nan(optim_name, optim_factory, device):
 
     for p_a, p_b in zip(model.parameters(), model2.parameters()):
         torch.testing.assert_close(p_a, p_b)
+
+
+def test_ademamix_beta3_schedule_beta1_zero():
+    from bitsandbytes.optim.ademamix import _scheduled_beta3
+
+    for step in (1, 10, 50, 100, 200):
+        expected = _scheduled_beta3(step, 100, 1e-30, 0.9999)
+        assert _scheduled_beta3(step, 100, 0.0, 0.9999) == pytest.approx(expected, rel=1e-4)
+    assert _scheduled_beta3(100, 100, 0.0, 0.9999) == 0.9999
 
 
 @pytest.mark.parametrize("optim_cls", [bnb.optim.LAMB, bnb.optim.LAMB32bit], ids=id_formatter("opt"))

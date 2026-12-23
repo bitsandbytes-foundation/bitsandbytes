@@ -8,6 +8,16 @@ import bitsandbytes.functional as F
 from bitsandbytes.optim.optimizer import _PAGED_DEVICE_TYPES, Optimizer2State
 
 
+def _scheduled_beta3(step: int, t_beta3: int, beta1: float, beta3: float) -> float:
+    ln_beta3 = math.log(beta3)
+    step_scale = step / t_beta3
+    if beta1 == 0.0:
+        # Limit of the schedule below as beta1 -> 0, where math.log(beta1) is undefined.
+        return min(math.exp(ln_beta3 / step_scale), beta3)
+    ln_beta1 = math.log(beta1)
+    return min(math.exp((ln_beta1 * ln_beta3) / (((1 - step_scale) * ln_beta3) + (step_scale * ln_beta1))), beta3)
+
+
 class _ReferenceAdEMAMix(torch.optim.Optimizer):
     """
     Reference: https://hf.co/papers/2409.03137
@@ -78,13 +88,7 @@ class _ReferenceAdEMAMix(torch.optim.Optimizer):
 
                 # Apply scheduler for beta3
                 if t_beta3 is not None:
-                    ln_beta1 = math.log(beta1)
-                    ln_beta3 = math.log(beta3)
-                    step_scale = group["step"] / t_beta3
-                    beta3 = min(
-                        math.exp((ln_beta1 * ln_beta3) / (((1 - step_scale) * ln_beta3) + (step_scale * ln_beta1))),
-                        beta3,
-                    )
+                    beta3 = _scheduled_beta3(group["step"], t_beta3, beta1, beta3)
 
                 # Update the EMAs
                 m1.mul_(beta1).add_(grad, alpha=1 - beta1)
@@ -204,12 +208,7 @@ class AdEMAMix(Optimizer2State):
 
         # Apply scheduler for beta3
         if t_beta3:
-            ln_beta1 = math.log(beta1)
-            ln_beta3 = math.log(beta3)
-            step_scale = step / t_beta3
-            beta3_t = min(
-                math.exp((ln_beta1 * ln_beta3) / (((1 - step_scale) * ln_beta3) + (step_scale * ln_beta1))), beta3
-            )
+            beta3_t = _scheduled_beta3(step, t_beta3, beta1, beta3)
         else:
             beta3_t = beta3
 
