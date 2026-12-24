@@ -58,21 +58,21 @@ void quantizeBlockwise(
         kQuantizeBlockwise<T, 256, 2, 0, DATA_TYPE><<<num_blocks, 128>>>(code, A, absmax, out, rand, rand_offset, n);
     else if (blocksize == 128)
         kQuantizeBlockwise<T, 128, 2, 0, DATA_TYPE><<<num_blocks, 64>>>(code, A, absmax, out, rand, rand_offset, n);
-    else if (blocksize == 64) {
+        } else if (blocksize == 64) {
         if constexpr (DATA_TYPE > 0) {
-            const int ws = bnb_host_warp_size();
-            const int num_qb = ws / (64 / 2);
+            constexpr int threads = 256;
+            constexpr int num_qb = threads / (64 / 8);
             int grid = (num_blocks + num_qb - 1) / num_qb;
-            kQuantizeBlockwiseSmall<T, 64, DATA_TYPE><<<grid, ws>>>(code, A, absmax, out, rand, rand_offset, n);
+            kQuantizeBlockwiseSmall<T, 64, DATA_TYPE><<<grid, threads>>>(code, A, absmax, out, rand, rand_offset, n);
         } else {
             kQuantizeBlockwise<T, 64, 2, 0, DATA_TYPE><<<num_blocks, 32>>>(code, A, absmax, out, rand, rand_offset, n);
         }
     } else if (blocksize == 32) {
         if constexpr (DATA_TYPE > 0) {
-            const int ws = bnb_host_warp_size();
-            const int num_qb = ws / (32 / 2);
+            constexpr int threads = 256;
+            constexpr int num_qb = threads / (32 / 8);
             int grid = (num_blocks + num_qb - 1) / num_qb;
-            kQuantizeBlockwiseSmall<T, 32, DATA_TYPE><<<grid, ws>>>(code, A, absmax, out, rand, rand_offset, n);
+            kQuantizeBlockwiseSmall<T, 32, DATA_TYPE><<<grid, threads>>>(code, A, absmax, out, rand, rand_offset, n);
         }
     }
 
