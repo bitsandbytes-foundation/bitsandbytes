@@ -382,3 +382,39 @@ def test_linear8bitlt_non_contiguous_input(device, threshold):
         # The bug reads unrelated rows, so the error is O(1); the tolerance only absorbs
         # last-bit differences between strided and contiguous paths on some backends.
         torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+def test_linear8bitlt_lora_backward_with_threshold(device):
+    torch.manual_seed(0)
+    layer = Linear8bitLt(64, 32, has_fp16_weights=False, threshold=6.0).to(device).eval()
+
+    # Leaf input with requires_grad=True and an outlier must not be mutated in-place.
+    leaf_x = torch.randn(8, 64, dtype=torch.float16, device=device)
+    leaf_x[0, 0] = 10.0
+    leaf_x.requires_grad_(True)
+    leaf_version = leaf_x._version
+    layer(leaf_x).sum().backward()
+    assert leaf_x._version == leaf_version
+    assert leaf_x.grad is not None
+    assert torch.isfinite(leaf_x.grad).all()
+
+    # Parallel LoRA branch shares the activation with Linear8bitLt; inplace mutation of
+    # the activation inside int8_vectorwise_quant would bump its version and break backward.
+    lora_a = torch.nn.Linear(64, 4, bias=False, dtype=torch.float16, device=device)
+    lora_b = torch.nn.Linear(4, 32, bias=False, dtype=torch.float16, device=device)
+    inp = torch.randn(8, 64, dtype=torch.float16, device=device, requires_grad=True)
+    outlier = torch.zeros_like(inp)
+    outlier[0, 0] = 100.0
+    x = inp + outlier
+    assert (x.abs() >= 6.0).any()
+
+    out = lora_b(lora_a(x)) + layer(x)
+    out.sum().backward()
+
+    assert inp.grad is not None
+    assert torch.isfinite(inp.grad).all()
+    assert lora_a.weight.grad is not None
+    assert torch.isfinite(lora_a.weight.grad).all()
+    assert lora_b.weight.grad is not None
+    assert torch.isfinite(lora_b.weight.grad).all()

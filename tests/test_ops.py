@@ -63,6 +63,23 @@ class TestLLMInt8Ops:
         opcheck(torch.ops.bitsandbytes.int8_vectorwise_quant, (A, threshold))
 
     @pytest.mark.parametrize("device", get_available_devices())
+    def test_int8_vectorwise_quant_does_not_mutate_input(self, device):
+        A = torch.randn(10, 20, dtype=torch.float16, device=device)
+        A[1, 0] = 1000.0
+        A.requires_grad_(True)
+        orig = A.detach().clone()
+        version_before = A._version
+
+        out_row, row_stats, outlier_cols = torch.ops.bitsandbytes.int8_vectorwise_quant.default(A, threshold=6.0)
+
+        assert A._version == version_before
+        assert torch.equal(A.detach(), orig)
+        assert outlier_cols is not None and 0 in outlier_cols.tolist()
+        assert (out_row[:, 0] == 0).all()
+        assert row_stats.shape == (10,)
+        opcheck(torch.ops.bitsandbytes.int8_vectorwise_quant, (A.detach(), 6.0))
+
+    @pytest.mark.parametrize("device", get_available_devices())
     def test_int8_mm_dequant(self, device):
         A = torch.randint(-128, 127, (256, 256), dtype=torch.int32, device=device)
         row_stats = torch.randn(256, dtype=torch.float32, device=device)

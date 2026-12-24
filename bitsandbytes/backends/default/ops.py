@@ -143,36 +143,29 @@ def _int8_linear_matmul_impl(A: torch.Tensor, B: torch.Tensor, out: Optional[tor
 def _(A: torch.Tensor, threshold=0.0):
     rows = A.numel() // A.shape[-1]
     outlier_cols = None
-
-    outlier_restore = None
+    A_quant = A
 
     if threshold > 0.0:
         outliers = A.abs() >= threshold
 
         if outliers.any():
             # Determine which columns contain outliers, and zero out the
-            # outliers ahead of quantization. We need to keep a backup of these
-            # outliers to restore them after quantization.
+            # outliers ahead of quantization without mutating A in-place.
             outlier_cols = torch.argwhere(outliers.any(dim=0)).view(-1)
-            outlier_restore = A[outliers].clone()
-            A[outliers] = 0
+            A_quant = A.masked_fill(outliers, 0)
         else:
             # Needed for torch.compile support.
             outlier_cols = torch.empty(0, device=A.device, dtype=torch.int64)
 
     # Get absmax for each row.
-    row_stats = torch.max(A.abs(), dim=1).values.float()
+    row_stats = torch.max(A_quant.abs(), dim=1).values.float()
 
     # Quantize row-wise to int8.
-    out_row = torch.round(A * (127.0 / row_stats.unsqueeze(-1))).to(torch.int8)
+    out_row = torch.round(A_quant * (127.0 / row_stats.unsqueeze(-1))).to(torch.int8)
 
     # Zero out values from outlier columns across all rows.
     if rows > 1 and outlier_cols is not None:
         out_row[:, outlier_cols] = 0
-
-    # Restore outliers.
-    if outlier_restore is not None:
-        A[outliers] = outlier_restore
 
     return out_row, row_stats, outlier_cols
 
