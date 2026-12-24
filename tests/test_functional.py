@@ -1157,6 +1157,82 @@ class TestQuantize4BitFunctional:
             out_kn = bnb.matmul_4bit(A, qB_kn, qs_kn)
         assert (ref.float() - out_kn.float()).abs().mean().item() < 0.115
 
+    @pytest.mark.parametrize("device", get_available_devices())
+    @pytest.mark.parametrize(
+        "shape,quant_storage",
+        [
+            ((1, 2), torch.uint8),
+            ((2, 2), torch.bfloat16),
+            ((2, 4), torch.float32),
+            ((1, 1, 2), torch.uint8),
+            ((2, 2, 2), torch.float32),
+        ],
+    )
+    def test_dequantize_4bit_single_element_packed_not_transposed(self, device, shape, quant_storage):
+        if device == "hpu" and not is_supported_on_hpu("nf4", torch.float32, quant_storage):
+            pytest.skip("This configuration is not supported on HPU.")
+
+        # Asymmetric values ensure a spurious transpose is caught even on square shapes.
+        numel = 1
+        for dim in shape:
+            numel *= dim
+        A = torch.linspace(-1.0, 1.0, numel, dtype=torch.float32, device=device).reshape(shape)
+        qA, qs = F.quantize_4bit(A, blocksize=64, quant_type="nf4", quant_storage=quant_storage)
+        assert qA.shape == (1, 1)
+
+        ref = torch.ops.bitsandbytes.dequantize_4bit.default(
+            qA, qs.absmax, qs.blocksize, qs.quant_type, qs.shape, qs.dtype
+        )
+
+        # Canonical [1, 1] packed tensor and 1D flattened view must preserve shape.
+        dq = F.dequantize_4bit(qA, qs)
+        assert dq.shape == shape
+        torch.testing.assert_close(dq, ref, rtol=0, atol=0)
+
+        dq_1d = F.dequantize_4bit(qA.reshape(-1), qs)
+        assert dq_1d.shape == shape
+        torch.testing.assert_close(dq_1d, ref, rtol=0, atol=0)
+
+        if device in ("cuda", "mps"):
+            out_buf = torch.empty(shape, dtype=qs.dtype, device=device)
+            dq_out = F.dequantize_4bit(qA, qs, out=out_buf)
+            assert dq_out.shape == shape
+            torch.testing.assert_close(dq_out, ref, rtol=0, atol=0)
+
+            out_buf_legacy = torch.empty(shape, dtype=qs.dtype, device=device)
+            dq_legacy = F.dequantize_4bit(
+                qA,
+                absmax=qs.absmax,
+                out=out_buf_legacy,
+                blocksize=qs.blocksize,
+                quant_type=qs.quant_type,
+            )
+            assert dq_legacy.shape == shape
+            torch.testing.assert_close(dq_legacy, ref, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("device", get_available_devices())
+    def test_dequantize_4bit_bc_transpose_shim(self, device):
+        if device == "hpu" and not is_supported_on_hpu("nf4", torch.float32, torch.uint8):
+            pytest.skip("This configuration is not supported on HPU.")
+
+        # Legacy [1, L] (L > 1) transposed packed weight on a 2D tensor still returns out.t().
+        A2d = torch.linspace(-1.0, 1.0, 32, dtype=torch.float32, device=device).reshape(4, 8)
+        q2d, qs2d = F.quantize_4bit(A2d, blocksize=64, quant_type="nf4", quant_storage=torch.uint8)
+        assert q2d.shape == (16, 1)
+        expected_2d = F.dequantize_4bit(q2d, qs2d)
+        dq_transposed = F.dequantize_4bit(q2d.t(), qs2d)
+        assert dq_transposed.shape == (8, 4)
+        torch.testing.assert_close(dq_transposed, expected_2d.t(), rtol=0, atol=0)
+
+        # >=3D outputs must not fail with RuntimeError from out.t() even when passed [1, L].
+        A3d = torch.linspace(-1.0, 1.0, 16, dtype=torch.float32, device=device).reshape(2, 2, 4)
+        q3d, qs3d = F.quantize_4bit(A3d, blocksize=64, quant_type="nf4", quant_storage=torch.uint8)
+        assert q3d.shape == (8, 1)
+        expected_3d = F.dequantize_4bit(q3d, qs3d)
+        dq_3d = F.dequantize_4bit(q3d.t(), qs3d)
+        assert dq_3d.shape == (2, 2, 4)
+        torch.testing.assert_close(dq_3d, expected_3d, rtol=0, atol=0)
+
 
 def test_normal_map_tree():
     code = F.create_normal_map()

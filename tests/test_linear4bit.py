@@ -601,3 +601,56 @@ def test_fsdp_state_dict_save_4bit():
             f"stdout: {result.stdout}\n"
             f"stderr: {result.stderr}"
         )
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.parametrize(
+    "in_features,out_features,quant_storage",
+    [
+        (2, 1, torch.uint8),
+        (4, 2, torch.float32),
+        (2, 2, torch.bfloat16),
+    ],
+)
+def test_linear4bit_small_weight_backward(device, in_features, out_features, quant_storage):
+    """Backward must not transpose weights when packed storage has shape (1, 1)."""
+    if device == "hpu" and not is_supported_on_hpu("nf4", torch.float32, quant_storage):
+        pytest.skip("This configuration is not supported on HPU.")
+
+    layer = bnb.nn.Linear4bit(
+        in_features,
+        out_features,
+        bias=False,
+        compute_dtype=torch.float32,
+        compress_statistics=False,
+        quant_type="nf4",
+        quant_storage=quant_storage,
+    )
+    # Use asymmetric weights so an accidental transpose on square (2, 2) changes gradients.
+    with torch.no_grad():
+        weight_vals = torch.linspace(-1.0, 1.0, out_features * in_features, dtype=torch.float32)
+        weight_vals[0] = 0.9
+        layer.weight.data.copy_(weight_vals.reshape(out_features, in_features))
+    layer = layer.to(device)
+    assert layer.weight.data.shape == (1, 1)
+
+    x = torch.linspace(0.25, 1.0, 2 * in_features, dtype=torch.float32, device=device).reshape(2, in_features)
+    x.requires_grad_(True)
+    grad_out = torch.linspace(0.5, 2.0, 2 * out_features, dtype=torch.float32, device=device).reshape(2, out_features)
+
+    out = layer(x)
+    assert out.shape == (2, out_features)
+    out.backward(grad_out)
+
+    w_dq = torch.ops.bitsandbytes.dequantize_4bit.default(
+        layer.weight.data,
+        layer.weight.quant_state.absmax,
+        layer.weight.quant_state.blocksize,
+        layer.weight.quant_state.quant_type,
+        layer.weight.quant_state.shape,
+        layer.weight.quant_state.dtype,
+    ).to(torch.float32)
+    torch.testing.assert_close(out.detach(), x.detach() @ w_dq.T, rtol=1e-5, atol=1e-5)
+    expected_grad = grad_out @ w_dq
+    assert x.grad is not None
+    torch.testing.assert_close(x.grad, expected_grad, rtol=1e-5, atol=1e-5)

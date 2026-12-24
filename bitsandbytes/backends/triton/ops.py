@@ -113,7 +113,7 @@ def dequantize_4bit(
     # )
     # Check if this is fine and fast
     if A.dtype != torch.uint8:
-        A = A.squeeze().view(torch.uint8).unsqueeze(1)
+        A = A.reshape(-1).contiguous().view(torch.uint8).unsqueeze(1)
 
     out = torch.empty(shape, dtype=dtype, device=A.device)
     with torch_accelerator_module.device(A.device):
@@ -135,6 +135,8 @@ def dequantize_4bit_inplace(
         raise ValueError(f"Expected out.shape == {shape}, got {out.shape}")
     if out.dtype != dtype:
         raise ValueError(f"Expected out.dtype == {dtype}, got {out.dtype}")
+    if A.dtype != torch.uint8:
+        A = A.reshape(-1).contiguous().view(torch.uint8).unsqueeze(1)
     with torch_accelerator_module.device(A.device):
         kernels_4bit.dequantize_4bit_impl(A, absmax, blocksize, quant_type, dtype, out=out)
 
@@ -148,7 +150,7 @@ def gemv_4bit(
     blocksize: int,
 ) -> torch.Tensor:
     if B.dtype != torch.uint8:
-        B = B.squeeze().view(torch.uint8).unsqueeze(1)
+        B = B.reshape(-1).contiguous().view(torch.uint8).unsqueeze(1)
 
     B_dq_triton = torch.empty(shapeB, dtype=A.dtype, device=A.device)
 
