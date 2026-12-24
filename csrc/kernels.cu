@@ -1,8 +1,3 @@
-// Copyright (c) Facebook, Inc. and its affiliates.
-//
-// This source code is licensed under the MIT license found in the
-// LICENSE file in the root directory of this source tree.
-
 #include "common.cuh"
 #include "compat_device.cuh"
 #include "kernels.cuh"
@@ -384,81 +379,117 @@ __global__ void kQuantizeBlockwise(
 //
 // Uses logical-warp WarpReduce<THREADS_PER_QB> so each quantization block's
 // threads reduce independently via warp shuffles.
+
 template <typename T, int QBLOCK_SIZE, int DATA_TYPE>
 __global__ void kQuantizeBlockwiseSmall(
-    float* code, T* __restrict__ const A, float* absmax, unsigned char* out, float* __restrict__ const rand,
-    const int rand_offset, const int64_t n
+    float* code, T* __restrict__ const A, float* __restrict__ absmax, unsigned char* __restrict__ out,
+    float* __restrict__ const rand, const int rand_offset, const int64_t n
 ) {
-    static_assert(QBLOCK_SIZE <= BNB_WARP_SIZE * 2, "QBLOCK_SIZE too large for one warp");
+    static_assert(QBLOCK_SIZE == 32 || QBLOCK_SIZE == 64, "kQuantizeBlockwiseSmall supports QBLOCK_SIZE 32 or 64");
 
-    constexpr int NUM_PER_TH = 2;
-    constexpr int THREADS = BNB_WARP_SIZE;
+    // 8 elements per thread: 16 B (uint4) for 16-bit types, 2x float4 for float.
+    // THREADS_PER_QB = 8 (bs=64) or 4 (bs=32), which divides both 32-wide (CUDA/RDNA) and 64-wide (CDNA) warps.
+    constexpr int NUM_PER_TH = 8;
     constexpr int THREADS_PER_QB = QBLOCK_SIZE / NUM_PER_TH;
-    constexpr int NUM_QB = THREADS / THREADS_PER_QB;
-    constexpr int TOTAL_VALUES = QBLOCK_SIZE * NUM_QB;
+    constexpr int BLOCK_THREADS = 256;
+    constexpr int QB_PER_BLOCK = BLOCK_THREADS / THREADS_PER_QB;
 
-    const int64_t base_idx = static_cast<int64_t>(blockIdx.x) * TOTAL_VALUES;
-    const int valid_items = static_cast<int>(min(static_cast<int64_t>(TOTAL_VALUES), n - base_idx));
+    const int qb_in_block = threadIdx.x / THREADS_PER_QB;
+    const int local_tid = threadIdx.x & (THREADS_PER_QB - 1);
+    const int64_t qb_idx = static_cast<int64_t>(blockIdx.x) * QB_PER_BLOCK + qb_in_block;
+    const int64_t qb_base = qb_idx * QBLOCK_SIZE;
+    const int64_t th_base = qb_base + local_tid * NUM_PER_TH;
+    const bool qb_valid = qb_base < n;
+    const bool full_th = (th_base + NUM_PER_TH) <= n;
 
-    T vals[NUM_PER_TH];
-    unsigned char qvals[NUM_PER_TH / 2];
+    float fvals[NUM_PER_TH];
+#pragma unroll
+    for (int j = 0; j < NUM_PER_TH; j++) {
+        fvals[j] = 0.0f;
+    }
+
+    if (full_th && (reinterpret_cast<uintptr_t>(A + th_base) & 15) == 0) {
+        if constexpr (sizeof(T) == 2) {
+            uint4 raw = *reinterpret_cast<const uint4*>(A + th_base);
+            const T* ptr = reinterpret_cast<const T*>(&raw);
+#pragma unroll
+            for (int j = 0; j < NUM_PER_TH; j++) {
+                fvals[j] = (float)ptr[j];
+            }
+        } else {
+            float4 r0 = *reinterpret_cast<const float4*>(A + th_base);
+            float4 r1 = *reinterpret_cast<const float4*>(A + th_base + 4);
+            fvals[0] = r0.x;
+            fvals[1] = r0.y;
+            fvals[2] = r0.z;
+            fvals[3] = r0.w;
+            fvals[4] = r1.x;
+            fvals[5] = r1.y;
+            fvals[6] = r1.z;
+            fvals[7] = r1.w;
+        }
+    } else if (qb_valid) {
+#pragma unroll
+        for (int j = 0; j < NUM_PER_TH; j++) {
+            const int64_t idx = th_base + j;
+            if (idx < n) {
+                fvals[j] = (float)A[idx];
+            }
+        }
+    }
+
     float local_abs_max = 0.0f;
+#pragma unroll
+    for (int j = 0; j < NUM_PER_TH; j++) {
+        local_abs_max = fmaxf(local_abs_max, fabsf(fvals[j]));
+    }
 
-    const int qb_id = threadIdx.x / THREADS_PER_QB;
-    const int local_tid = threadIdx.x % THREADS_PER_QB;
+    // Warp-uniform butterfly max reduction across THREADS_PER_QB lanes (zero SMEM, zero __syncthreads).
+#pragma unroll
+    for (int offset = THREADS_PER_QB / 2; offset > 0; offset >>= 1) {
+#if BNB_HIP
+        local_abs_max = fmaxf(local_abs_max, __shfl_xor(local_abs_max, offset));
+#else
+        local_abs_max = fmaxf(local_abs_max, __shfl_xor_sync(0xffffffffu, local_abs_max, offset));
+#endif
+    }
 
-    typedef bnb_cub::BlockLoad<T, THREADS, NUM_PER_TH, bnb_cub::BLOCK_LOAD_WARP_TRANSPOSE> LoadT;
-    typedef bnb_cub::BlockStore<unsigned char, THREADS, NUM_PER_TH / 2, bnb_cub::BLOCK_STORE_WARP_TRANSPOSE> StoreChar;
-    typedef bnb_cub::WarpReduce<float, THREADS_PER_QB> WarpReduce;
-
-    __shared__ typename LoadT::TempStorage loadt;
-    __shared__ typename StoreChar::TempStorage storec;
-    __shared__ typename WarpReduce::TempStorage warp_reduce[NUM_QB];
-    __shared__ float smem_absmax_value[NUM_QB];
-
-    const bool qb_valid = qb_id * QBLOCK_SIZE < valid_items;
-
-    __syncthreads();
-    LoadT(loadt).Load(&(A[base_idx]), vals, valid_items, (T)0.0f);
-
-    local_abs_max = -FLT_MAX;
-#pragma unroll NUM_PER_TH
-    for (int j = 0; j < NUM_PER_TH; j++)
-        local_abs_max = fmaxf(local_abs_max, fabsf((float)vals[j]));
-
-    local_abs_max = WarpReduce(warp_reduce[qb_id]).Reduce(local_abs_max, BNB_MAX_OP);
+    if (!qb_valid) {
+        return;
+    }
 
     if (local_tid == 0) {
-        if (qb_valid) {
-            smem_absmax_value[qb_id] = 1.0f / local_abs_max;
-            absmax[static_cast<int64_t>(blockIdx.x) * NUM_QB + qb_id] = local_abs_max;
+        absmax[qb_idx] = local_abs_max;
+    }
+
+    const float inv_absmax = 1.0f / local_abs_max;
+    uint32_t packed = 0;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        const float v0 = fvals[2 * j] * inv_absmax;
+        const float v1 = fvals[2 * j + 1] * inv_absmax;
+        uint32_t byte_val;
+        if constexpr (DATA_TYPE == FP4) {
+            byte_val = (static_cast<uint32_t>(dQuantizeFP4(v0)) << 4) | static_cast<uint32_t>(dQuantizeFP4(v1));
         } else {
-            smem_absmax_value[qb_id] = 0.0f;
+            byte_val = (static_cast<uint32_t>(dQuantizeNF4(v0)) << 4) | static_cast<uint32_t>(dQuantizeNF4(v1));
         }
-    }
-    __syncthreads();
-
-    local_abs_max = smem_absmax_value[qb_id];
-
-    switch (DATA_TYPE) {
-    case FP4:
-#pragma unroll NUM_PER_TH
-        for (int j = 0; j < NUM_PER_TH / 2; j++) {
-            qvals[j] = dQuantizeFP4(((float)vals[2 * j]) * local_abs_max) << 4;
-            qvals[j] |= dQuantizeFP4(((float)vals[2 * j + 1]) * local_abs_max);
-        }
-        break;
-    case NF4:
-#pragma unroll NUM_PER_TH
-        for (int j = 0; j < NUM_PER_TH / 2; j++) {
-            qvals[j] = dQuantizeNF4(((float)vals[2 * j]) * local_abs_max) << 4;
-            qvals[j] |= dQuantizeNF4(((float)vals[2 * j + 1]) * local_abs_max);
-        }
-        break;
+        packed |= byte_val << (j * 8);
     }
 
-    __syncthreads();
-    StoreChar(storec).Store(&(out[base_idx / 2]), qvals, (valid_items + 1) / 2);
+    const int64_t out_th_base = th_base / 2;
+    const int64_t total_out_bytes = (n + 1) / 2;
+    if (full_th && (reinterpret_cast<uintptr_t>(out + out_th_base) & 3) == 0) {
+        *reinterpret_cast<uint32_t*>(out + out_th_base) = packed;
+    } else {
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int64_t oidx = out_th_base + j;
+            if (oidx < total_out_bytes) {
+                out[oidx] = static_cast<unsigned char>((packed >> (j * 8)) & 0xFFu);
+            }
+        }
+    }
 }
 
 template <typename T, int TILE_SIZE, int THREADS, int NUM_PER_TH, int DATA_TYPE>
@@ -1574,9 +1605,9 @@ template <typename T, int FUNC> __global__ void kfunc(T* A, T* B, T value, long 
     }
 }
 
-//==============================================================
+
 //                   TEMPLATE DEFINITIONS
-//==============================================================
+
 
 template __global__ void kfunc<float, FILL>(float* A, float* B, float value, long n);
 template __global__ void kfunc<unsigned char, FILL>(unsigned char* A, unsigned char* B, unsigned char value, long n);
@@ -1853,3 +1884,5 @@ MAKE_OptimizerStatic8bit1StateBlockwise(LION, bnb_bfloat16, 256, 1)
 MAKE_OptimizerStatic8bit1StateBlockwise(ADAGRAD, float, 256, 1)
 MAKE_OptimizerStatic8bit1StateBlockwise(ADAGRAD, half, 256, 1)
 MAKE_OptimizerStatic8bit1StateBlockwise(ADAGRAD, bnb_bfloat16, 256, 1)
+
+        
