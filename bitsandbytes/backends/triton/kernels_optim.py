@@ -1077,13 +1077,14 @@ def _optimizer_update_2state_8bit_blockwise_triton_kernel(
         tl.store(absmax2_ptr + block_start_idx + tl.arange(0, N_PER_TH), new_absmax2)
 
     elif OPTIMIZER_ID == 5:  # ADEMAMIX
-        # AdEMAMix has a stacked state1 (m1, m2) and state2 (nu)
+        # AdEMAMix has a stacked state1 (m1, m2) and state2 (nu); absmax1 has shape (2, n_blocks)
+        n_blocks = tl.cdiv(n_elements, BLOCK_SIZE_N)
         m1 = dequant_8bit_blockwise_kernel_util(state1_ptr, offsets, qmap1_ptr, absmax1_ptr, mask, BLOCK_SIZE_N)
         m2 = dequant_8bit_blockwise_kernel_util(
             state1_ptr + n_elements,
             offsets,
             qmap1_ptr,
-            absmax1_ptr + n_elements // BLOCK_SIZE_N,
+            absmax1_ptr + n_blocks,
             mask,
             BLOCK_SIZE_N,
         )
@@ -1127,7 +1128,7 @@ def _optimizer_update_2state_8bit_blockwise_triton_kernel(
         m2_codes, new_absmax_m2 = quantize_8bit_blockwise_kernel_util(m2, qmap1_ptr, 256, BLOCK_SIZE_N, N_PER_TH)
         tl.store(state1_ptr + n_elements + offsets, m2_codes, mask=mask)
         tl.store(
-            absmax1_ptr + block_start_idx + tl.arange(0, N_PER_TH) + n_elements // BLOCK_SIZE_N,
+            absmax1_ptr + block_start_idx + tl.arange(0, N_PER_TH) + n_blocks,
             new_absmax_m2,
         )
 

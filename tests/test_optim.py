@@ -886,3 +886,77 @@ def test_adagrad8bit_rejects_non_8_optim_bits():
         bnb.optim.Adagrad8bit(p, optim_bits=32)
     # default (optim_bits=8) still constructs
     bnb.optim.Adagrad8bit(p)
+
+
+@pytest.mark.parametrize("optim_cls", [bnb.optim.AdEMAMix8bit, bnb.optim.PagedAdEMAMix8bit], ids=id_formatter("opt"))
+@pytest.mark.parametrize("n", [5000, 9408], ids=id_formatter("n"))
+@pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.skipif(not get_available_devices(), reason="No device")
+def test_ademamix8bit_non_multiple_of_blocksize(optim_cls, n, device):
+    """Regression test for #2211: non-multiple-of-256 parameter sizes must not overlap fast/slow EMA absmax slots."""
+    torch.manual_seed(0)
+    steps = 100
+    p0 = torch.randn(n, device=device, dtype=torch.float32) * 0.5
+    grads = [torch.randn(n, device=device, dtype=torch.float32) * 0.01 for _ in range(steps)]
+
+    p_ref = torch.nn.Parameter(p0.clone())
+    p_bnb = torch.nn.Parameter(p0.clone())
+    opt_ref = bnb.optim.ademamix._ReferenceAdEMAMix([p_ref], lr=1e-3, weight_decay=0.0)
+    opt_bnb = optim_cls([p_bnb], lr=1e-3, weight_decay=0.0)
+
+    for g in grads:
+        p_ref.grad = g.clone()
+        p_bnb.grad = g.clone()
+        opt_ref.step()
+        opt_bnb.step()
+
+    scale = (p_ref.detach() - p0).abs().max()
+    rel_err = (p_bnb.detach() - p_ref.detach()).abs() / scale
+    tail = n - (n % 256)
+    assert rel_err[:256].max().item() < 0.08
+    assert rel_err[256:tail].max().item() < 0.08
+    assert rel_err[tail:].max().item() < 0.08
+
+    state = opt_bnb.state[p_bnb]
+    assert (state["absmax1"] > 0).all()
+    m1 = F.dequantize_blockwise(A=state["state1"][0], absmax=state["absmax1"][0], code=state["qmap1"], blocksize=256)
+    m2 = F.dequantize_blockwise(A=state["state1"][1], absmax=state["absmax1"][1], code=state["qmap1"], blocksize=256)
+    ref_m1, ref_m2 = opt_ref.state[p_ref]["m1_m2"][0], opt_ref.state[p_ref]["m1_m2"][1]
+    assert (m1 - ref_m1).abs().max().item() < 1e-3
+    assert (m2 - ref_m2).abs().max().item() < 1e-3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton optimizer kernel test")
+def test_ademamix8bit_triton_kernel_non_multiple_of_blocksize():
+    """Regression test for #2211 on the Triton 8-bit blockwise AdEMAMix kernel."""
+    pytest.importorskip("triton")
+    from bitsandbytes.backends.triton.ops import optimizer_update_8bit_blockwise as triton_opt_update
+
+    torch.manual_seed(0)
+    n, steps = 5000, 100
+    p0 = torch.randn(n, device="cuda", dtype=torch.float32) * 0.5
+    grads = [torch.randn(n, device="cuda", dtype=torch.float32) * 0.01 for _ in range(steps)]
+
+    p_ref = torch.nn.Parameter(p0.clone())
+    p_bnb = torch.nn.Parameter(p0.clone())
+    opt_ref = bnb.optim.ademamix._ReferenceAdEMAMix([p_ref], lr=1e-3, weight_decay=0.0)
+    opt_bnb = bnb.optim.AdEMAMix8bit([p_bnb], lr=1e-3, weight_decay=0.0)
+
+    orig_fn = F.optimizer_update_8bit_blockwise
+    try:
+        F.optimizer_update_8bit_blockwise = triton_opt_update
+        for g in grads:
+            p_ref.grad = g.clone()
+            p_bnb.grad = g.clone()
+            opt_ref.step()
+            opt_bnb.step()
+    finally:
+        F.optimizer_update_8bit_blockwise = orig_fn
+
+    scale = (p_ref.detach() - p0).abs().max()
+    rel_err = (p_bnb.detach() - p_ref.detach()).abs() / scale
+    tail = n - (n % 256)
+    assert rel_err[:256].max().item() < 0.08
+    assert rel_err[256:tail].max().item() < 0.08
+    assert rel_err[tail:].max().item() < 0.08
+    assert (opt_bnb.state[p_bnb]["absmax1"] > 0).all()
