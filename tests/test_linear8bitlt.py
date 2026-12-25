@@ -382,3 +382,50 @@ def test_linear8bitlt_non_contiguous_input(device, threshold):
         # The bug reads unrelated rows, so the error is O(1); the tolerance only absorbs
         # last-bit differences between strided and contiguous paths on some backends.
         torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=["fp16", "bf16", "fp32"])
+def test_int8params_dtype_cast_keeps_quantized_storage(device, dtype):
+    # Quantized Int8Params store row-wise int8 codes plus SCB scales. A dtype cast
+    # used to convert those codes numerically, so Linear8bitLt produced wrong outputs
+    # and a later .to(device) re-quantized the cast codes as if they were original weights.
+    torch.manual_seed(0)
+    layer = Linear8bitLt(32, 16, bias=False, has_fp16_weights=False).to(device)
+    torch.manual_seed(0)
+    ref_layer = Linear8bitLt(32, 16, bias=False, has_fp16_weights=False).to(device)
+    x = torch.randn(4, 32, device=device, dtype=torch.float16)
+
+    packed = layer.weight.data.clone()
+    scb = layer.weight.SCB.clone()
+    # Convert before the first forward so cached matmul state cannot hide the cast.
+    layer.weight = layer.weight.to(device=device, dtype=dtype)
+
+    assert isinstance(layer.weight, bnb.nn.Int8Params)
+    assert layer.weight.dtype == torch.int8
+    torch.testing.assert_close(layer.weight.data, packed, rtol=0, atol=0)
+    torch.testing.assert_close(layer.weight.SCB, scb, rtol=0, atol=0)
+    with torch.no_grad():
+        out = layer(x)
+        ref = ref_layer(x)
+    torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+def test_embedding8bit_dtype_cast_then_to_device_keeps_quantized_weight(device):
+    torch.manual_seed(0)
+    emb = bnb.nn.Embedding8bit(16, 32).to(device)
+    idx = torch.tensor([1, 4, 7], device=device)
+    with torch.no_grad():
+        ref = emb(idx)
+
+    packed = emb.weight.data.clone()
+    emb.weight = emb.weight.to(device=device, dtype=torch.float16)
+    # A second device move used to treat the cast codes as unquantized fp16 weights.
+    emb.weight = emb.weight.to(device)
+
+    assert emb.weight.dtype == torch.int8
+    torch.testing.assert_close(emb.weight.data, packed, rtol=0, atol=0)
+    with torch.no_grad():
+        out = emb(idx)
+    torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)

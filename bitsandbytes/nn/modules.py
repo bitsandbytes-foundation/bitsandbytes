@@ -792,6 +792,13 @@ class Int8Params(torch.nn.Parameter):
             # In this circumstance, we want to quantize if we haven't already.
             return self._quantize(device)
 
+        # Quantized storage holds row-wise int8 codes. Casting those codes to a
+        # floating dtype rewrites them numerically, so later forwards dequantize
+        # the wrong values and a subsequent .to(device) treats the tensor as
+        # unquantized weights.
+        if is_quantized:
+            dtype = None
+
         # Create a new parameter on the target device.
         new_param = Int8Params(
             super().to(device=device, dtype=dtype, non_blocking=non_blocking),
