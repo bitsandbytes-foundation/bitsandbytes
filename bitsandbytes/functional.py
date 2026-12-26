@@ -853,7 +853,8 @@ def get_4bit_type(typename, device=None, blocksize=64):
     if data is None:
         raise NotImplementedError(f"Typename {typename} not supported")
 
-    data = torch.tensor(data, device=device)
+    # Backends cache this codebook and its quantization bounds across default dtype changes.
+    data = torch.tensor(data, dtype=torch.float32, device=device)
     data.div_(data.abs().max())
 
     assert data.numel() == 16
