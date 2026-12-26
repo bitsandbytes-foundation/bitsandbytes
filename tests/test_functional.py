@@ -709,6 +709,22 @@ class TestQuantize4BitFunctional:
 
     @pytest.mark.parametrize("device", get_available_devices())
     @pytest.mark.parametrize("quant_type", ["fp4", "nf4"])
+    def test_4bit_double_quant_negative_absmax_no_sign_flip(self, device, quant_type):
+        W = torch.zeros(256, 64, device=device)
+        W[:, 0] = 1.0
+        W[0, 0] = 219 / 64
+        W[1] = torch.linspace(-1, 1, 64, device=device) / 1024
+
+        q, state = F.quantize_4bit(W, quant_type=quant_type, compress_statistics=True)
+        absmax = F.dequantize_blockwise(state.absmax, state.state2) + state.offset
+        assert absmax[1].item() < 0
+
+        Wd = F.dequantize_4bit(q, state)
+        assert not ((W * Wd) < 0).any()
+        torch.testing.assert_close(Wd[1], torch.zeros_like(Wd[1]), rtol=0, atol=0)
+
+    @pytest.mark.parametrize("device", get_available_devices())
+    @pytest.mark.parametrize("quant_type", ["fp4", "nf4"])
     @pytest.mark.parametrize("default_dtype", [torch.float16, torch.bfloat16], ids=describe_dtype)
     def test_4bit_compressed_stats_from_dict_default_dtype(self, device, quant_type, default_dtype):
         """from_dict must restore nested_offset exactly when the global default dtype is not float32."""
