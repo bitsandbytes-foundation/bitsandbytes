@@ -942,13 +942,15 @@ def quantize_4bit(
         qabsmax, state2 = quantize_blockwise(_absmax - offset, blocksize=256)
         # A block whose reconstructed absmax is negative would dequantize every nonzero code with the
         # wrong sign. Store such blocks as zeros using the codebook's zero code point instead.
-        neg = (dequantize_blockwise(qabsmax, state2) + offset < 0).nonzero().view(-1)
-        if neg.numel():
-            zero_code = (code == 0).nonzero()[0].item()
-            zero_byte = (zero_code << 4) | zero_code
-            packed = _out.view(torch.uint8).view(-1)
-            idx = (neg[:, None] * (blocksize // 2) + torch.arange(blocksize // 2, device=neg.device)).view(-1)
-            packed[idx[idx < packed.numel()]] = zero_byte
+        neg = dequantize_blockwise(qabsmax, state2) + offset < 0
+        zero_code = 7 if quant_type == "nf4" else 0
+        zero_byte = (zero_code << 4) | zero_code
+        block_bytes = blocksize // 2
+        packed = _out.view(torch.uint8).view(-1)
+        full_blocks = packed.numel() // block_bytes
+        full = packed[: full_blocks * block_bytes].view(full_blocks, block_bytes)
+        full.masked_fill_(neg[:full_blocks, None], zero_byte)
+        packed[full_blocks * block_bytes :].masked_fill_(neg[full_blocks:], zero_byte)
         del _absmax
         state = QuantState(
             absmax=qabsmax,
