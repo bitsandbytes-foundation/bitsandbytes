@@ -1,0 +1,55 @@
+# Muon
+
+[Muon](https://kellerjordan.github.io/posts/muon/) uses Newton-Schulz iterations to orthogonalize the momentum update for each 2D hidden weight matrix. Use a separate optimizer such as [`~bitsandbytes.optim.AdamW8bit`] for biases, normalization parameters, embeddings, and the output layer.
+
+```py
+import torch
+import bitsandbytes as bnb
+
+hidden = torch.nn.Linear(512, 1024, device="cuda")
+head = torch.nn.Linear(1024, 10, device="cuda")
+muon = bnb.optim.Muon8bit([hidden.weight], lr=0.02)
+adamw = bnb.optim.AdamW8bit([hidden.bias, *head.parameters()], lr=3e-4)
+
+muon.zero_grad()
+adamw.zero_grad()
+loss = head(hidden(torch.randn(16, 512, device="cuda")).relu()).square().mean()
+loss.backward()
+muon.step()
+adamw.step()
+```
+
+[`~bitsandbytes.optim.Muon8bit`] keeps one byte per momentum element, one FP32 scale per 256 elements and a shared dynamic codebook. Matrices smaller than `min_8bit_size` (4096 elements by default) keep FP32 momentum. The optimizer uses the updated momentum before quantization for the current step. Newton-Schulz iterations run in BF16 on CUDA devices with native BF16 support and in FP32 otherwise. Temporary matrices also contribute to peak memory.
+
+The base learning rate controls decoupled weight decay. The `adjust_lr_fn` argument scales only the orthogonalized update, following [PyTorch Muon](https://docs.pytorch.org/docs/2.14/generated/torch.optim.Muon.html). For a matrix with `rows` outputs and `cols` inputs, the multipliers are
+
+| `adjust_lr_fn` | Multiplier |
+|---|---|
+| `None` or `"original"` | `sqrt(max(1, rows / cols))` |
+| `"match_rms_adamw"` | `0.2 * sqrt(max(rows, cols))` |
+| `"spectral_unclamped"` | `sqrt(rows / cols)` |
+
+## Muon[[api-class]]
+
+[[autodoc]] bitsandbytes.optim.Muon
+    - __init__
+
+## Muon8bit
+
+[[autodoc]] bitsandbytes.optim.Muon8bit
+    - __init__
+
+## Muon32bit
+
+[[autodoc]] bitsandbytes.optim.Muon32bit
+    - __init__
+
+## PagedMuon
+
+[[autodoc]] bitsandbytes.optim.PagedMuon
+    - __init__
+
+## PagedMuon8bit
+
+[[autodoc]] bitsandbytes.optim.PagedMuon8bit
+    - __init__
