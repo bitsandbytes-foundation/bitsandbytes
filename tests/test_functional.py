@@ -587,6 +587,27 @@ class TestLLMInt8Functional:
 
 class TestQuantize4BitFunctional:
     @pytest.mark.parametrize("device", get_available_devices())
+    @pytest.mark.parametrize("quant_type, value", [("nf4", 0.8614), ("fp4", 0.834)])
+    @pytest.mark.parametrize("default_dtype", [torch.bfloat16, torch.float16], ids=describe_dtype)
+    def test_4bit_codebook_default_dtype(self, device, quant_type, value, default_dtype):
+        if device == "hpu" and not is_supported_on_hpu(quant_type, torch.float32):
+            pytest.skip("This configuration is not supported on HPU.")
+
+        # These values change bins if the codebook is first built in bfloat16.
+        weight = torch.ones(32, dtype=torch.float32, device=device)
+        weight[0] = value
+        expected = F.get_4bit_type(quant_type, device=device)
+        previous = torch.get_default_dtype()
+        torch.set_default_dtype(default_dtype)
+        try:
+            packed, state = F.quantize_4bit(weight, blocksize=32, quant_type=quant_type)
+        finally:
+            torch.set_default_dtype(previous)
+
+        assert (packed[0, 0].item() >> 4) == (expected - value).abs().argmin().item()
+        torch.testing.assert_close(state.code, expected, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("device", get_available_devices())
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16], ids=describe_dtype)
     @pytest.mark.parametrize("quant_type", ["fp4", "nf4"])
     @pytest.mark.parametrize(
