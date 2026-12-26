@@ -49,6 +49,8 @@
       title: LARS
     - local: reference/optim/lion
       title: Lion
+    - local: reference/optim/muon
+      title: Muon
     - local: reference/optim/rmsprop
       title: RMSprop
     - local: reference/optim/sgd
