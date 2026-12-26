@@ -15,11 +15,14 @@ class CUDASpecs:
     @property
     def has_imma(self) -> bool:
         if torch.version.hip:
-            # ROCm: int8 matrix cores (MFMA) start at CDNA1 (gfx908). The GCN5 parts
-            # (gfx900/gfx906/gfx90c) have none. This previously returned
-            # `torch.version.hip` -- a version *string* -- which is always truthy, so
-            # every AMD GPU was reported as IMMA-capable.
-            return not get_rocm_gpu_arch().startswith(("gfx900", "gfx906", "gfx90c"))
+            # ROCm: int8 matrix cores start at CDNA1 (gfx908, MFMA) and RDNA3 (gfx1100, WMMA).
+            # GCN5 (gfx900/gfx906/gfx90c), RDNA1/2 (gfx10xx), and unknown arches have none.
+            # This previously returned `torch.version.hip` -- a version *string* -- which is
+            # always truthy, so every AMD GPU was reported as IMMA-capable.
+            arch = get_rocm_gpu_arch()
+            if arch == "unknown":
+                return False
+            return not arch.startswith(("gfx900", "gfx906", "gfx90c", "gfx10"))
         return self.highest_compute_capability >= (7, 5)
 
 

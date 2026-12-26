@@ -98,7 +98,7 @@ def get_cuda_bnb_library_path(cuda_specs: CUDASpecs) -> Path:
         override_value = override_value.strip()
         if not override_value.isdigit():
             dotted = override_value.split(".")
-            if len(dotted) >= 2 and all(part.isdigit() for part in dotted[:2]):
+            if len(dotted) in (2, 3) and all(part.isdigit() for part in dotted):
                 override_value = "".join(dotted[:2])
             else:
                 raise RuntimeError(
@@ -432,15 +432,19 @@ def _register_windows_dll_directories() -> None:
             candidates += [Path(root) / "bin", Path(root) / "lib"]
     # torch ships the runtime it was built against, which on a ROCm build is a
     # reliable source of amdhip64*.dll.
-    candidates.append(Path(torch.__file__).parent / "lib")
+    if getattr(torch, "__file__", None):
+        candidates.append(Path(torch.__file__).parent / "lib")
     candidates += [Path(entry) for entry in os.environ.get("PATH", "").split(os.pathsep) if entry]
 
     seen = set()
     for directory in candidates:
         try:
-            if directory in seen or not directory.is_dir():
+            if not directory.is_dir():
                 continue
-            seen.add(directory)
+            key = os.path.normcase(str(directory.resolve()))
+            if key in seen:
+                continue
+            seen.add(key)
             if not any(directory.glob("amdhip64*.dll")) and not any(directory.glob("cudart64*.dll")):
                 continue
             _DLL_DIR_HANDLES.append(os.add_dll_directory(str(directory)))

@@ -177,8 +177,9 @@ def test_dll_registration_skips_directories_without_a_runtime(monkeypatch, tmp_p
 # --------------------------------------------------------------------------------------
 
 
-def test_dotted_override_is_accepted(monkeypatch):
-    monkeypatch.setenv(_override_var(), "7.2")
+@pytest.mark.parametrize("value", ["7.2", "7.2.0"])
+def test_dotted_override_is_accepted(monkeypatch, value):
+    monkeypatch.setenv(_override_var(), value)
     path = cextension.get_cuda_bnb_library_path(_spec())
     prefix = "rocm" if cextension.HIP_ENVIRONMENT else "cuda"
     assert path.name == f"libbitsandbytes_{prefix}72{DYNAMIC_LIBRARY_SUFFIX}"
@@ -191,8 +192,9 @@ def test_compact_override_is_still_accepted(monkeypatch):
     assert path.name == f"libbitsandbytes_{prefix}72{DYNAMIC_LIBRARY_SUFFIX}"
 
 
-def test_garbage_override_still_raises(monkeypatch):
-    monkeypatch.setenv(_override_var(), "seventy")
+@pytest.mark.parametrize("value", ["seventy", "7.2.abc", "7.", ".2", "7.2.0.1"])
+def test_garbage_override_still_raises(monkeypatch, value):
+    monkeypatch.setenv(_override_var(), value)
     with pytest.raises(RuntimeError, match="digits only"):
         cextension.get_cuda_bnb_library_path(_spec())
 
@@ -222,7 +224,18 @@ def test_rocm_arch_is_unknown_without_hip(monkeypatch):
     assert cuda_specs.get_rocm_gpu_arch() == "unknown"
 
 
-@pytest.mark.parametrize("arch,expected", [("gfx1201", True), ("gfx942", True), ("gfx906", False), ("gfx900", False)])
+@pytest.mark.parametrize(
+    "arch,expected",
+    [
+        ("gfx1201", True),
+        ("gfx1100", True),
+        ("gfx942", True),
+        ("gfx1030", False),
+        ("gfx906", False),
+        ("gfx900", False),
+        ("unknown", False),
+    ],
+)
 def test_has_imma_returns_a_bool(monkeypatch, arch, expected):
     from bitsandbytes import cuda_specs
 
