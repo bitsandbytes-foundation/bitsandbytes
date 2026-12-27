@@ -570,6 +570,257 @@ static inline uint16_t norm_to_lut_index(float val) {
     return static_cast<uint16_t>((val + 1.0f) * 0.5f * (kLUTSize - 1) + 0.5f);
 }
 
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+
+static inline bool bnb_has_avx2_fma() {
+#if defined(_MSC_VER)
+    return true;
+#else
+    static const bool supported = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    return supported;
+#endif
+}
+
+static inline float avx2_fabs_scalar(float val) {
+    uint32_t bits;
+    std::memcpy(&bits, &val, sizeof(bits));
+    bits &= 0x7fffffffu;
+    std::memcpy(&val, &bits, sizeof(val));
+    return val;
+}
+
+static inline uint16_t avx2_norm_to_lut_index_scalar(float val) {
+    val = (val < -1.0f) ? -1.0f : val;
+    val = (val > 1.0f) ? 1.0f : val;
+    // Matches std::fmaf(val + 1.0f, 32767.5f, 0.5f) with zero diffs over [-1, 1].
+    return static_cast<uint16_t>((val + 1.0f) * 0.5f * (kLUTSize - 1) + 0.5f);
+}
+
+#if defined(_MSC_VER)
+
+static inline __m256 avx2_bf16x8_to_f32(const bf16_t* src) {
+    const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
+    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(raw), 16));
+}
+
+static inline __m256 avx2_fp16x8_to_f32(const fp16_t* src) {
+    const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
+    return _mm256_cvtph_ps(raw);
+}
+
+template <typename T> static inline __m256 avx2_load_f32x8(const T* src) {
+    if constexpr (std::is_same<T, float>::value) {
+        return _mm256_loadu_ps(src);
+    } else if constexpr (std::is_same<T, bf16_t>::value) {
+        return avx2_bf16x8_to_f32(src);
+    } else {
+        return avx2_fp16x8_to_f32(src);
+    }
+}
+
+template <typename T> static inline float avx2_absmax(const T* data, long long n) {
+    const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    __m256 vmax0 = _mm256_setzero_ps();
+    __m256 vmax1 = _mm256_setzero_ps();
+    long long i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m256 v0 = _mm256_and_ps(avx2_load_f32x8<T>(data + i), abs_mask);
+        const __m256 v1 = _mm256_and_ps(avx2_load_f32x8<T>(data + i + 8), abs_mask);
+        // Operand order (v, vmax) matches std::max(vmax, v): keeps vmax if v is NaN.
+        vmax0 = _mm256_max_ps(v0, vmax0);
+        vmax1 = _mm256_max_ps(v1, vmax1);
+    }
+    vmax0 = _mm256_max_ps(vmax1, vmax0);
+    for (; i + 8 <= n; i += 8) {
+        const __m256 v = _mm256_and_ps(avx2_load_f32x8<T>(data + i), abs_mask);
+        vmax0 = _mm256_max_ps(v, vmax0);
+    }
+    const __m128 hi = _mm256_extractf128_ps(vmax0, 1);
+    const __m128 lo = _mm256_castps256_ps128(vmax0);
+    __m128 m = _mm_max_ps(hi, lo);
+    m = _mm_max_ps(_mm_movehl_ps(m, m), m);
+    m = _mm_max_ss(_mm_shuffle_ps(m, m, 1), m);
+    float result = _mm_cvtss_f32(m);
+    for (; i < n; ++i) {
+        float val;
+        if constexpr (std::is_same<T, float>::value)
+            val = data[i];
+        else if constexpr (std::is_same<T, bf16_t>::value)
+            val = bf16_to_float(data[i].v);
+        else
+            val = fp16_to_float(data[i].v);
+        const float aval = avx2_fabs_scalar(val);
+        result = (result < aval) ? aval : result;
+    }
+    return result;
+}
+
+template <typename T>
+static inline void avx2_quantize_loop(
+    const T* src, long long block_len, float inv_absmax, const unsigned char* lut, unsigned char* dst
+) {
+    const __m256 vinv = _mm256_set1_ps(inv_absmax);
+    const __m256 neg_one = _mm256_set1_ps(-1.0f);
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 lut_half_max = _mm256_set1_ps(0.5f * (kLUTSize - 1));
+    const __m256 half = _mm256_set1_ps(0.5f);
+    long long i = 0;
+    for (; i + 8 <= block_len; i += 8) {
+        __m256 v = _mm256_mul_ps(avx2_load_f32x8<T>(src + i), vinv);
+        v = _mm256_max_ps(v, neg_one);
+        v = _mm256_min_ps(v, one);
+        const __m256 scaled = _mm256_fmadd_ps(_mm256_add_ps(v, one), lut_half_max, half);
+        const __m256i indices = _mm256_cvttps_epi32(scaled);
+        alignas(32) int32_t idx_arr[8];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(idx_arr), indices);
+        dst[i + 0] = lut[idx_arr[0]];
+        dst[i + 1] = lut[idx_arr[1]];
+        dst[i + 2] = lut[idx_arr[2]];
+        dst[i + 3] = lut[idx_arr[3]];
+        dst[i + 4] = lut[idx_arr[4]];
+        dst[i + 5] = lut[idx_arr[5]];
+        dst[i + 6] = lut[idx_arr[6]];
+        dst[i + 7] = lut[idx_arr[7]];
+    }
+    for (; i < block_len; ++i) {
+        float val;
+        if constexpr (std::is_same<T, float>::value)
+            val = src[i];
+        else if constexpr (std::is_same<T, bf16_t>::value)
+            val = bf16_to_float(src[i].v);
+        else
+            val = fp16_to_float(src[i].v);
+        dst[i] = lut[avx2_norm_to_lut_index_scalar(val * inv_absmax)];
+    }
+}
+
+#else // GCC/Clang under #pragma GCC target("avx2,fma,no-avx512f")
+
+// Use GCC/Clang vector extensions and builtins rather than <immintrin.h> wrappers so
+// GCC does not reject inlining across target-attribute mismatch with global -mavx512f.
+using bnb_f32x8 = float __attribute__((vector_size(32)));
+using bnb_i32x8 = int32_t __attribute__((vector_size(32)));
+using bnb_u32x8 = uint32_t __attribute__((vector_size(32)));
+using bnb_u16x8 = uint16_t __attribute__((vector_size(16)));
+using bnb_i16x8 = short __attribute__((vector_size(16)));
+
+static inline bnb_f32x8 avx2_splat_f32(float x) { return bnb_f32x8{x, x, x, x, x, x, x, x}; }
+
+static inline bnb_f32x8 avx2_abs_f32x8(bnb_f32x8 v) {
+    constexpr uint32_t kAbsMask = 0x7fffffffu;
+    const bnb_u32x8 mask = {kAbsMask, kAbsMask, kAbsMask, kAbsMask, kAbsMask, kAbsMask, kAbsMask, kAbsMask};
+    bnb_u32x8 bits;
+    std::memcpy(&bits, &v, sizeof(bits));
+    bits &= mask;
+    std::memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+template <typename T> static inline bnb_f32x8 avx2_load_f32x8(const T* src) {
+    if constexpr (std::is_same<T, float>::value) {
+        bnb_f32x8 v;
+        std::memcpy(&v, src, sizeof(v));
+        return v;
+    } else if constexpr (std::is_same<T, bf16_t>::value) {
+        bnb_u16x8 raw;
+        std::memcpy(&raw, src, sizeof(raw));
+        const bnb_u32x8 wide = __builtin_convertvector(raw, bnb_u32x8) << 16;
+        bnb_f32x8 v;
+        std::memcpy(&v, &wide, sizeof(v));
+        return v;
+    } else {
+#if defined(__F16C__)
+        bnb_i16x8 raw;
+        std::memcpy(&raw, src, sizeof(raw));
+        return __builtin_ia32_vcvtph2ps256(raw);
+#else
+        return bnb_f32x8{fp16_to_float(src[0].v), fp16_to_float(src[1].v), fp16_to_float(src[2].v),
+                         fp16_to_float(src[3].v), fp16_to_float(src[4].v), fp16_to_float(src[5].v),
+                         fp16_to_float(src[6].v), fp16_to_float(src[7].v)};
+#endif
+    }
+}
+
+template <typename T> static inline float avx2_absmax(const T* data, long long n) {
+    bnb_f32x8 vmax0 = avx2_splat_f32(0.0f);
+    bnb_f32x8 vmax1 = avx2_splat_f32(0.0f);
+    long long i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const bnb_f32x8 v0 = avx2_abs_f32x8(avx2_load_f32x8<T>(data + i));
+        const bnb_f32x8 v1 = avx2_abs_f32x8(avx2_load_f32x8<T>(data + i + 8));
+        // Operand order (v, vmax) matches std::max(vmax, v): keeps vmax if v is NaN.
+        vmax0 = __builtin_ia32_maxps256(v0, vmax0);
+        vmax1 = __builtin_ia32_maxps256(v1, vmax1);
+    }
+    vmax0 = __builtin_ia32_maxps256(vmax1, vmax0);
+    for (; i + 8 <= n; i += 8) {
+        const bnb_f32x8 v = avx2_abs_f32x8(avx2_load_f32x8<T>(data + i));
+        vmax0 = __builtin_ia32_maxps256(v, vmax0);
+    }
+    float lanes[8];
+    std::memcpy(lanes, &vmax0, sizeof(lanes));
+    float result = lanes[0];
+    for (int l = 1; l < 8; ++l) {
+        result = (result < lanes[l]) ? lanes[l] : result;
+    }
+    for (; i < n; ++i) {
+        float val;
+        if constexpr (std::is_same<T, float>::value)
+            val = data[i];
+        else if constexpr (std::is_same<T, bf16_t>::value)
+            val = bf16_to_float(data[i].v);
+        else
+            val = fp16_to_float(data[i].v);
+        const float aval = avx2_fabs_scalar(val);
+        result = (result < aval) ? aval : result;
+    }
+    return result;
+}
+
+template <typename T>
+static inline void avx2_quantize_loop(
+    const T* src, long long block_len, float inv_absmax, const unsigned char* lut, unsigned char* dst
+) {
+    const bnb_f32x8 vinv = avx2_splat_f32(inv_absmax);
+    const bnb_f32x8 neg_one = avx2_splat_f32(-1.0f);
+    const bnb_f32x8 one = avx2_splat_f32(1.0f);
+    const bnb_f32x8 lut_half_max = avx2_splat_f32(0.5f * (kLUTSize - 1));
+    const bnb_f32x8 half = avx2_splat_f32(0.5f);
+    long long i = 0;
+    for (; i + 8 <= block_len; i += 8) {
+        bnb_f32x8 v = avx2_load_f32x8<T>(src + i) * vinv;
+        // Operand order matches ARM NEON vmax(-1) then vmin(1): NaN clamps to -1.0f (index 0).
+        v = __builtin_ia32_maxps256(v, neg_one);
+        v = __builtin_ia32_minps256(v, one);
+        const bnb_f32x8 scaled = __builtin_ia32_vfmaddps256(v + one, lut_half_max, half);
+        const bnb_i32x8 indices = __builtin_ia32_cvttps2dq256(scaled);
+        int32_t idx_arr[8];
+        std::memcpy(idx_arr, &indices, sizeof(idx_arr));
+        dst[i + 0] = lut[idx_arr[0]];
+        dst[i + 1] = lut[idx_arr[1]];
+        dst[i + 2] = lut[idx_arr[2]];
+        dst[i + 3] = lut[idx_arr[3]];
+        dst[i + 4] = lut[idx_arr[4]];
+        dst[i + 5] = lut[idx_arr[5]];
+        dst[i + 6] = lut[idx_arr[6]];
+        dst[i + 7] = lut[idx_arr[7]];
+    }
+    for (; i < block_len; ++i) {
+        float val;
+        if constexpr (std::is_same<T, float>::value)
+            val = src[i];
+        else if constexpr (std::is_same<T, bf16_t>::value)
+            val = bf16_to_float(src[i].v);
+        else
+            val = fp16_to_float(src[i].v);
+        dst[i] = lut[avx2_norm_to_lut_index_scalar(val * inv_absmax)];
+    }
+}
+
+#endif // _MSC_VER
+
+#endif // (__x86_64__ || _M_X64) && __AVX2__ && (__FMA__ || _MSC_VER)
+
 template <typename T>
 void quantize_cpu_impl(float* code, const T* A, float* absmax, unsigned char* out, long long blocksize, long long n) {
     if (blocksize <= 0 || n <= 0)
@@ -579,6 +830,9 @@ void quantize_cpu_impl(float* code, const T* A, float* absmax, unsigned char* ou
     const unsigned char* lut = get_global_lut(code);
 
     const long long num_blocks = (n + blocksize - 1) / blocksize;
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    const bool use_avx2 = bnb_has_avx2_fma();
+#endif
 
     BNB_OMP_PARALLEL_FOR
     for (long long b = 0; b < num_blocks; ++b) {
@@ -591,6 +845,21 @@ void quantize_cpu_impl(float* code, const T* A, float* absmax, unsigned char* ou
 
 #if defined(_M_ARM64) || defined(__aarch64__)
         absmax_block = neon_absmax<T>(A + block_start, block_len);
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+        if (use_avx2) {
+            absmax_block = avx2_absmax<T>(A + block_start, block_len);
+        } else {
+            for (long long i = block_start; i < block_end; ++i) {
+                float val;
+                if constexpr (std::is_same<T, float>::value)
+                    val = A[i];
+                else if constexpr (std::is_same<T, bf16_t>::value)
+                    val = bf16_to_float(A[i].v);
+                else
+                    val = fp16_to_float(A[i].v);
+                absmax_block = std::max(absmax_block, std::fabs(val));
+            }
+        }
 #else
 #pragma omp simd reduction(max : absmax_block)
         for (long long i = block_start; i < block_end; ++i) {
@@ -646,6 +915,21 @@ void quantize_cpu_impl(float* code, const T* A, float* absmax, unsigned char* ou
                 else
                     val = fp16_to_float(A[block_start + i].v);
                 out[block_start + i] = lut[norm_to_lut_index(val * inv_absmax)];
+            }
+        }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+        if (use_avx2) {
+            avx2_quantize_loop<T>(A + block_start, block_len, inv_absmax, lut, out + block_start);
+        } else {
+            for (long long i = block_start; i < block_end; ++i) {
+                float val;
+                if constexpr (std::is_same<T, float>::value)
+                    val = A[i];
+                else if constexpr (std::is_same<T, bf16_t>::value)
+                    val = bf16_to_float(A[i].v);
+                else
+                    val = fp16_to_float(A[i].v);
+                out[i] = lut[norm_to_lut_index(val * inv_absmax)];
             }
         }
 #else
