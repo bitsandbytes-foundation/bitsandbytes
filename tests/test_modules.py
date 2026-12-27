@@ -492,3 +492,25 @@ def test_embedding_not_implemented_error():
     with pytest.raises(NotImplementedError):
         emb = bnb.nn.Embedding8bit(32, 32)
         emb.state_dict()
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize("embedding", [True, False])
+def test_reject_float_checkpoint_after_int8_quantization(device, dtype, strict, embedding):
+    if embedding:
+        source = nn.Embedding(32, 64, dtype=dtype)
+        target = bnb.nn.Embedding8bit(32, 64)
+    else:
+        source = nn.Linear(64, 32, dtype=dtype)
+        target = bnb.nn.Linear8bitLt(64, 32, has_fp16_weights=False)
+
+    model = nn.Sequential(target).to(device)
+    codes = target.weight.detach().clone()
+    scales = target.weight.SCB.clone()
+    with pytest.raises(RuntimeError, match=r"0\.weight.*already quantized"):
+        model.load_state_dict(nn.Sequential(source).state_dict(), strict=strict)
+
+    assert torch.equal(target.weight, codes)
+    assert torch.equal(target.weight.SCB, scales)

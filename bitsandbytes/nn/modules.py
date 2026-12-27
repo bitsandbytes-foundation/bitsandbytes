@@ -830,6 +830,18 @@ def maybe_rearrange_weight(state_dict, prefix, local_metadata, strict, missing_k
         raise ValueError(f"Only 'row' weight format is supported, got {weight_format}")
 
 
+def _check_int8_weight(module, state_dict, prefix, local_metadata, *args):
+    if local_metadata.get("assign_to_params_buffers", False):
+        return
+
+    weight = state_dict.get(f"{prefix}weight")
+    if torch.is_tensor(weight) and weight.is_floating_point() and module.weight.dtype == torch.int8:
+        raise RuntimeError(
+            f"Cannot copy floating-point {prefix}weight into an already quantized {type(module).__name__}. "
+            "Load the floating-point checkpoint before calling .to(device)."
+        )
+
+
 class Embedding8bit(nn.Embedding):
     """
     This class implements [LLM.int8()](https://arxiv.org/abs/2208.07339) algorithm for embedding layer
@@ -858,6 +870,10 @@ class Embedding8bit(nn.Embedding):
 
     def _save_to_state_dict(self, destination, prefix, keep_vars):
         raise NotImplementedError("Saving Embedding8bit module is not implemented")
+
+    def _load_from_state_dict(self, *args, **kwargs):
+        with self.register_load_state_dict_pre_hook(_check_int8_weight):
+            super()._load_from_state_dict(*args, **kwargs)
 
     def forward(self, input: Tensor) -> Tensor:
         if not hasattr(self.weight, "SCB"):
@@ -1126,15 +1142,17 @@ class Linear8bitLt(nn.Linear):
         unexpected_keys,
         error_msgs,
     ):
-        super()._load_from_state_dict(
-            state_dict,
-            prefix,
-            local_metadata,
-            strict,
-            missing_keys,
-            unexpected_keys,
-            error_msgs,
-        )
+        # Run after existing pre-hooks that may quantize the incoming weight.
+        with self.register_load_state_dict_pre_hook(_check_int8_weight):
+            super()._load_from_state_dict(
+                state_dict,
+                prefix,
+                local_metadata,
+                strict,
+                missing_keys,
+                unexpected_keys,
+                error_msgs,
+            )
         unexpected_copy = list(unexpected_keys)
 
         for key in unexpected_copy:

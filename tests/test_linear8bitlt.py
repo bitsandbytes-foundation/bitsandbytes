@@ -250,6 +250,36 @@ def test_linear8bit_load_state_dict_raises_runtime_for_tied_weight():
 
 
 @pytest.mark.parametrize("device", get_available_devices())
+def test_linear8bit_load_float_after_forward(device):
+    layer = Linear8bitLt(32, 64, has_fp16_weights=False).to(device)
+    x = torch.randn(4, 32, dtype=torch.half, device=device)
+    expected = layer(x)
+    with pytest.raises(RuntimeError, match="already quantized"):
+        layer.load_state_dict(torch.nn.Linear(32, 64).state_dict())
+    torch.testing.assert_close(layer(x), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+def test_linear8bit_quantizing_load_hook(device):
+    source = torch.nn.Linear(32, 64)
+    layer = Linear8bitLt(32, 64, has_fp16_weights=False).to(device)
+
+    def quantize(module, state_dict, prefix, *args):
+        weight = bnb.nn.Int8Params(state_dict["weight"], requires_grad=False).to(device)
+        state_dict["weight"] = weight.data
+        state_dict["SCB"] = weight.SCB
+
+    with layer.register_load_state_dict_pre_hook(quantize):
+        layer.load_state_dict(source.state_dict())
+
+    reference = Linear8bitLt(32, 64, has_fp16_weights=False)
+    reference.load_state_dict(source.state_dict())
+    reference.to(device)
+    assert torch.equal(layer.weight, reference.weight)
+    assert torch.equal(layer.weight.SCB, reference.weight.SCB)
+
+
+@pytest.mark.parametrize("device", get_available_devices())
 @pytest.mark.parametrize("threshold", [0.0, 6.0], ids=id_formatter("threshold"))
 @pytest.mark.parametrize("bias", TRUE_FALSE, ids=id_formatter("bias"))
 @pytest.mark.parametrize("fullgraph", TRUE_FALSE, ids=id_formatter("fullgraph"))
