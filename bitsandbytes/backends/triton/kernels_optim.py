@@ -56,7 +56,7 @@ def _optimizer_precondition_2state_32bit(
     N_PER_TH: tl.constexpr,
 ):
     """Preprocessing optimizer, computing update norm (2-state optimizer)"""
-    pid = tl.program_id(axis=0)
+    pid = tl.program_id(axis=0).to(tl.int64)
     block_start_idx = pid * N_PER_TH
     offsets = block_start_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE * N_PER_TH)
     mask = offsets < n_elements
@@ -111,7 +111,7 @@ def _optimizer_precondition_1state_32bit(
     N_PER_TH: tl.constexpr,
 ):
     """Preprocessing optimizer, computing update norm (1-state optimizer)"""
-    pid = tl.program_id(axis=0)
+    pid = tl.program_id(axis=0).to(tl.int64)
     block_start_idx = pid * N_PER_TH
     offsets = block_start_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE * N_PER_TH)
     mask = offsets < n_elements
@@ -175,7 +175,7 @@ def _optimizer_update_2state_32bit_triton_kernel(
     N_PER_TH: tl.constexpr,
 ):
     """2-state optimizer kernel"""
-    pid = tl.program_id(axis=0)
+    pid = tl.program_id(axis=0).to(tl.int64)
     block_start_idx = pid * N_PER_TH
     offsets = block_start_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE * N_PER_TH)
     mask = offsets < n_elements
@@ -275,7 +275,7 @@ def _optimizer_update_1state_32bit_triton_kernel(
     N_PER_TH: tl.constexpr,
 ):
     """1-state optimizer kernel"""
-    pid = tl.program_id(axis=0)
+    pid = tl.program_id(axis=0).to(tl.int64)
     block_start_idx = pid * N_PER_TH
     offsets = block_start_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE * N_PER_TH)
     mask = offsets < n_elements
@@ -929,7 +929,7 @@ def _optimizer_update_1state_8bit_blockwise_triton_kernel(
     Supports: Momentum, RMSprop, Adagrad, Lion.
     """
     # 1. Boilerplate: pid, offsets, mask
-    pid = tl.program_id(axis=0)
+    pid = tl.program_id(axis=0).to(tl.int64)
     block_start_idx = pid * N_PER_TH
     offsets = block_start_idx * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N * N_PER_TH)
     mask = offsets < n_elements
@@ -1024,7 +1024,7 @@ def _optimizer_update_2state_8bit_blockwise_triton_kernel(
     Supports: Adam, AdEMAMix.
     """
     # 1. Boilerplate: pid, offsets, mask
-    pid = tl.program_id(axis=0)
+    pid = tl.program_id(axis=0).to(tl.int64)
     block_start_idx = pid * N_PER_TH
     offsets = block_start_idx * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N * N_PER_TH)
     mask = offsets < n_elements

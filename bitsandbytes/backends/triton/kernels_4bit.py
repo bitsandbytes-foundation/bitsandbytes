@@ -27,7 +27,7 @@ def quantize_fp4_blockwise_kernel(
     SPLIT_NUM_BLOCKS: tl.constexpr,
 ):
     PAIRED_SPLIT_NUM_BLOCKS: tl.constexpr = SPLIT_NUM_BLOCKS * 2
-    block_start_idx = tl.program_id(0) * PAIRED_SPLIT_NUM_BLOCKS
+    block_start_idx = tl.program_id(0).to(tl.int64) * PAIRED_SPLIT_NUM_BLOCKS
     thread_idx = tl.arange(0, PAIRED_SPLIT_NUM_BLOCKS * BLOCK_SIZE)
 
     offsets = block_start_idx * BLOCK_SIZE + thread_idx
@@ -96,7 +96,7 @@ def quantize_nf4_blockwise_kernel(
     SPLIT_NUM_BLOCKS: tl.constexpr,
 ):
     PAIRED_SPLIT_NUM_BLOCKS: tl.constexpr = SPLIT_NUM_BLOCKS * 2
-    block_start_idx = tl.program_id(0) * PAIRED_SPLIT_NUM_BLOCKS
+    block_start_idx = tl.program_id(0).to(tl.int64) * PAIRED_SPLIT_NUM_BLOCKS
     thread_idx = tl.arange(0, PAIRED_SPLIT_NUM_BLOCKS * BLOCK_SIZE)
 
     offsets = block_start_idx * BLOCK_SIZE + thread_idx
@@ -347,7 +347,7 @@ def dequant_4bit_kernel(
     QUANT_BLOCK: tl.constexpr,
     SPLIT_SIZE: tl.constexpr,
 ):
-    pid = tl.program_id(axis=0)  # We use a 1D launch grid so axis is 0.
+    pid = tl.program_id(axis=0).to(tl.int64)  # We use a 1D launch grid so axis is 0.
     block_start = pid * SPLIT_SIZE
     offsets = block_start + tl.arange(0, SPLIT_SIZE)
     mask = offsets < num_paired_elements
@@ -390,7 +390,7 @@ def dequant_fp4_kernel(
     QUANT_BLOCK: tl.constexpr,
     SPLIT_SIZE: tl.constexpr,
 ):
-    pid = tl.program_id(axis=0)  # We use a 1D launch grid so axis is 0.
+    pid = tl.program_id(axis=0).to(tl.int64)  # We use a 1D launch grid so axis is 0.
     block_start = pid * SPLIT_SIZE
     offsets = block_start + tl.arange(0, SPLIT_SIZE)
     mask = offsets < num_paired_elements
@@ -432,7 +432,7 @@ def dequant_nf4_kernel(
     QUANT_BLOCK: tl.constexpr,
     SPLIT_SIZE: tl.constexpr,
 ):
-    pid = tl.program_id(axis=0)  # We use a 1D launch grid so axis is 0.
+    pid = tl.program_id(axis=0).to(tl.int64)  # We use a 1D launch grid so axis is 0.
     block_start = pid * SPLIT_SIZE
     offsets = block_start + tl.arange(0, SPLIT_SIZE)
     mask = offsets < num_paired_elements
@@ -533,7 +533,7 @@ def quantize_4bit_blockwise_kernel(
     SPLIT_NUM_BLOCKS: tl.constexpr,
 ):
     PAIRED_SPLIT_NUM_BLOCKS: tl.constexpr = SPLIT_NUM_BLOCKS * 2
-    block_start_idx = tl.program_id(0) * PAIRED_SPLIT_NUM_BLOCKS
+    block_start_idx = tl.program_id(0).to(tl.int64) * PAIRED_SPLIT_NUM_BLOCKS
     thread_idx = tl.arange(0, PAIRED_SPLIT_NUM_BLOCKS * BLOCK_SIZE)
 
     offsets = block_start_idx * BLOCK_SIZE + thread_idx

@@ -34,7 +34,7 @@ def dequant_8bit_kernel(
     QUANT_BLOCK: tl.constexpr,
     SPLIT_SIZE: tl.constexpr,
 ):
-    pid = tl.program_id(axis=0)
+    pid = tl.program_id(axis=0).to(tl.int64)
     block_start = pid * SPLIT_SIZE
     offsets = block_start + tl.arange(0, SPLIT_SIZE)
     mask = offsets < n
@@ -91,7 +91,7 @@ def quantize_8bit_blockwise_kernel(
     CODE_SIZE: tl.constexpr,
     SPLIT_NUM_BLOCKS: tl.constexpr,
 ):
-    block_start_idx = tl.program_id(0) * SPLIT_NUM_BLOCKS
+    block_start_idx = tl.program_id(0).to(tl.int64) * SPLIT_NUM_BLOCKS
     thread_idx = tl.arange(0, SPLIT_NUM_BLOCKS * BLOCK_SIZE)
 
     offsets = block_start_idx * BLOCK_SIZE + thread_idx
