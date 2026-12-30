@@ -245,7 +245,19 @@ class Optimizer8bit(torch.optim.Optimizer):
                 for k, v in value.items():
                     if k in self.non_castable_tensor_keys:
                         if move_to_device:
-                            value[k] = v.to(param.device)
+                            if (
+                                self.is_paged
+                                and k in ("state1", "state2")
+                                and param.device.type in _PAGED_DEVICE_TYPES
+                                and param.numel() >= 1e5
+                            ):
+                                # Back into paged memory, where init_state puts it in a fresh run
+                                buff = F.get_paged(*v.shape, dtype=v.dtype, device=param.device)
+                                self.page_mng.paged_tensors.append(buff)
+                                sync_gpu(param)  # Windows can't write paged memory from the CPU while the GPU is busy
+                                value[k] = buff.copy_(v)
+                            else:
+                                value[k] = v.to(param.device)
                     else:
                         value[k] = cast(param, v)
 
