@@ -225,7 +225,7 @@ def test_optimizer32bit(dim1, dim2, gtype, optim_name, device):
                 # allow up to 10 errors for Lion
                 assert_most_approx_close(
                     torch_optimizer.state[p1][name1],
-                    bnb_optimizer.state[p2][name2],
+                    bnb_optimizer.state[p2][name2].to(device),
                     atol=atol,
                     rtol=rtol,
                     max_error_count=10,
@@ -826,6 +826,42 @@ def test_ademamix_state_dict_no_nan(optim_name, optim_factory, device):
 
     for p_a, p_b in zip(model.parameters(), model2.parameters()):
         torch.testing.assert_close(p_a, p_b)
+
+
+@pytest.mark.parametrize("load_to_device", [False, True], ids=id_formatter("load_to_device"))
+@pytest.mark.parametrize("device", get_available_devices(), ids=id_formatter("device"))
+def test_paged_optimizer_resume(load_to_device, device):
+    """A resumed paged optimizer must keep its state in paged memory and continue like the original.
+
+    Regression test for https://github.com/bitsandbytes-foundation/bitsandbytes/issues/782
+    """
+    if device not in ("cuda", "xpu"):
+        pytest.skip(f"Paged optimizers are not meaningful on {device}")
+
+    if sys.platform == "win32":
+        pytest.skip("Paged optimizers can have issues on Windows.")
+
+    p1 = torch.randn(512, 512, device=device)
+    opt1 = bnb.optim.PagedAdamW8bit([p1])
+    p1.grad = torch.randn_like(p1)
+    opt1.step()
+
+    buf = io.BytesIO()
+    torch.save(opt1.state_dict(), buf)
+    buf.seek(0)
+    p2 = p1.clone()
+    opt2 = bnb.optim.PagedAdamW8bit([p2])
+    opt2.load_state_dict(torch.load(buf, map_location=device if load_to_device else "cpu"))
+
+    paged_ptrs = {t.data_ptr() for t in F.GlobalPageManager.get_instance().paged_tensors}
+    for name in ("state1", "state2"):
+        assert opt2.state[p2][name].data_ptr() in paged_ptrs
+
+    p1.grad = torch.randn_like(p1)
+    p2.grad = p1.grad.clone()
+    opt1.step()
+    opt2.step()
+    torch.testing.assert_close(p1, p2, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("optim_cls", [bnb.optim.LAMB, bnb.optim.LAMB32bit], ids=id_formatter("opt"))
