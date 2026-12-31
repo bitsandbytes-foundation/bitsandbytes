@@ -709,6 +709,56 @@ class TestQuantize4BitFunctional:
 
     @pytest.mark.parametrize("device", get_available_devices())
     @pytest.mark.parametrize("quant_type", ["fp4", "nf4"])
+    def test_4bit_double_quant_negative_absmax_no_sign_flip(self, device, quant_type):
+        W = torch.zeros(256, 64, device=device)
+        W[:, 0] = 1.0
+        W[0, 0] = 219 / 64
+        W[1] = torch.linspace(-1, 1, 64, device=device) / 1024
+
+        q, state = F.quantize_4bit(W, quant_type=quant_type, compress_statistics=True)
+        absmax = F.dequantize_blockwise(state.absmax, state.state2) + state.offset
+        assert absmax[1].item() < 0
+
+        Wd = F.dequantize_4bit(q, state)
+        assert not ((W * Wd) < 0).any()
+        torch.testing.assert_close(Wd[1], torch.zeros_like(Wd[1]), rtol=0, atol=0)
+
+    @pytest.mark.parametrize("device", get_available_devices())
+    @pytest.mark.parametrize("quant_type", ["fp4", "nf4"])
+    @pytest.mark.parametrize("final_block", [32, 64], ids=id_formatter("final_block"))
+    def test_4bit_compressed_stats_fullgraph_compile(self, device, quant_type, final_block):
+        blocksize = 64
+        n_blocks = 256
+        total = (n_blocks - 1) * blocksize + final_block if final_block == 32 else n_blocks * blocksize
+        values = torch.zeros(total)
+        for block in range(n_blocks):
+            values[block * blocksize] = 1.0
+        values[0] = 219 / 64
+        values[blocksize : 2 * blocksize] = torch.linspace(-1, 1, blocksize) / 1024
+        values[-final_block:] = torch.linspace(-1, 1, final_block) / 1024
+        W = values.view(total // 16, 16).to(device)
+
+        eager_q, eager_state = F.quantize_4bit(W, blocksize=blocksize, quant_type=quant_type, compress_statistics=True)
+        absmax = F.dequantize_blockwise(eager_state.absmax, eager_state.state2) + eager_state.offset
+        assert absmax[1] < 0
+        assert absmax[-1] < 0
+
+        compiled = torch.compile(F.quantize_4bit, backend="eager", fullgraph=True)
+        compiled_q, compiled_state = compiled(W, blocksize=blocksize, quant_type=quant_type, compress_statistics=True)
+
+        assert torch.equal(compiled_q, eager_q)
+        assert torch.equal(compiled_state.absmax, eager_state.absmax)
+        assert torch.equal(compiled_state.state2.absmax, eager_state.state2.absmax)
+        assert torch.equal(compiled_state.state2.code, eager_state.state2.code)
+        assert torch.equal(compiled_state.code, eager_state.code)
+        assert torch.equal(compiled_state.offset, eager_state.offset)
+        eager_out = F.dequantize_4bit(eager_q, eager_state)
+        compiled_out = F.dequantize_4bit(compiled_q, compiled_state)
+        assert torch.equal(compiled_out, eager_out)
+        assert (eager_out.view(-1)[-final_block:] == 0).all()
+
+    @pytest.mark.parametrize("device", get_available_devices())
+    @pytest.mark.parametrize("quant_type", ["fp4", "nf4"])
     @pytest.mark.parametrize("default_dtype", [torch.float16, torch.bfloat16], ids=describe_dtype)
     def test_4bit_compressed_stats_from_dict_default_dtype(self, device, quant_type, default_dtype):
         """from_dict must restore nested_offset exactly when the global default dtype is not float32."""
