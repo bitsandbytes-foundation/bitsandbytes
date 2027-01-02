@@ -170,7 +170,6 @@ def test_prequantized_replacement(device, dtype, quant_type):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16], ids=describe_dtype)
 @pytest.mark.parametrize("quant_type", ["nf4", "fp4"])
 @pytest.mark.parametrize("compress_statistics", TRUE_FALSE, ids=id_formatter("compress_statistics"))
-@pytest.mark.skipif(torch.__version__ < (2, 5), reason="state dict hook requires torch >= 2.5.0")
 def test_state_dict_functionality(device, dtype, quant_type, compress_statistics):
     """Test that state dict saving works with quantized parameters."""
     if device == "hpu" and not is_supported_on_hpu(quant_type, dtype):
@@ -268,7 +267,6 @@ def test_error_conditions():
 
 @pytest.mark.parametrize("device", get_available_devices())
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16], ids=describe_dtype)
-@pytest.mark.skipif(torch.__version__ < (2, 5), reason="state dict hook requires torch >= 2.5.0")
 def test_quant_state_preservation(device, dtype):
     """Test that quantization state is properly preserved and accessible."""
     if device == "hpu" and not is_supported_on_hpu("nf4", dtype):
@@ -302,7 +300,6 @@ def test_quant_state_preservation(device, dtype):
 
 @pytest.mark.parametrize("device", get_available_devices())
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16], ids=describe_dtype)
-@pytest.mark.skipif(torch.__version__ < (2, 5), reason="state dict hook requires torch >= 2.5.0")
 def test_multiple_parameters(device, dtype):
     """Test applying parametrization to multiple parameters in the same module."""
     if device == "hpu" and not is_supported_on_hpu("nf4", dtype):

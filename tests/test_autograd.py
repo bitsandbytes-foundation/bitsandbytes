@@ -43,10 +43,6 @@ def test_matmullt(
         req_grad = list(req_grad)
         req_grad[2] = False
 
-    if device == "cpu" and dtype != torch.float32 and has_fp16_weights and any(req_grad):
-        if torch.__version__ < (2, 6):
-            pytest.xfail("mse_loss bf16/fp16 on CPU is not supported in torch < 2.6")
-
     for i in range(3):
         # normal multiply
         if funcs[0] in [torch.mm, torch.matmul]:
@@ -160,9 +156,6 @@ def test_matmul_4bit(
     if not has_bias:
         req_grad = list(req_grad)
         req_grad[2] = False
-
-    if device == "cpu" and dtype != torch.float32 and any(req_grad) and torch.__version__ < (2, 6):
-        pytest.xfail("mse_loss fp16 on CPU is not supported in torch < 2.6")
 
     if device == "hpu" and not is_supported_on_hpu(quant_type, dtype):
         pytest.skip("This configuration is not supported on HPU.")
