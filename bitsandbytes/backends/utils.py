@@ -1,4 +1,6 @@
+import functools
 from importlib.metadata import metadata
+import logging
 
 from packaging import version
 import torch
@@ -11,56 +13,8 @@ try:
 except ImportError:
     triton_available = False
 
+logger = logging.getLogger(__name__)
 
-_NF4_QUANT_TABLE = torch.tensor(
-    [
-        -1.0,
-        -0.6961928009986877,
-        -0.5250730514526367,
-        -0.39491748809814453,
-        -0.28444138169288635,
-        -0.18477343022823334,
-        -0.09105003625154495,
-        0.0,
-        0.07958029955625534,
-        0.16093020141124725,
-        0.24611230194568634,
-        0.33791524171829224,
-        0.44070982933044434,
-        0.5626170039176941,
-        0.7229568362236023,
-        1.0,
-    ],
-    dtype=torch.float32,
-    device="xpu"
-    if hasattr(torch, "xpu") and torch.xpu.is_available()
-    else "cpu",  # Only cpu/xpu use this table for now.
-)
-_FP4_QUANT_TABLE = torch.tensor(
-    [
-        0.0000,
-        0.0052,
-        0.6667,
-        1.0000,
-        0.3333,
-        0.5000,
-        0.1667,
-        0.2500,
-        0.0000,
-        -0.0052,
-        -0.6667,
-        -1.0000,
-        -0.3333,
-        -0.5000,
-        -0.1667,
-        -0.2500,
-    ],
-    dtype=torch.float32,
-    device="xpu"
-    if hasattr(torch, "xpu") and torch.xpu.is_available()
-    else "cpu",  # Only cpu/xpu use this table for now.
-)
-CODE = {"nf4": _NF4_QUANT_TABLE, "fp4": _FP4_QUANT_TABLE}
 
 # Cache 4-bit dequantization code tensors per (quant_type, device).
 _code_4bit_cache: dict[tuple[str, torch.device], torch.Tensor] = {}
@@ -73,6 +27,18 @@ def _get_4bit_code(quant_type: str, device: torch.device) -> torch.Tensor:
 
         _code_4bit_cache[key] = get_4bit_type(quant_type, device=device)
     return _code_4bit_cache[key]
+
+
+@functools.cache
+def _warn_gemm_4bit_unaligned(N: int, K: int, blocksize: int) -> None:
+    logger.warning(
+        "gemm_4bit: inner dimension K=%d of weight shape (%d, %d) is not a multiple of blocksize=%d, "
+        "falling back to slower implementation.",
+        K,
+        N,
+        K,
+        blocksize,
+    )
 
 
 def get_gaudi_sw_version():

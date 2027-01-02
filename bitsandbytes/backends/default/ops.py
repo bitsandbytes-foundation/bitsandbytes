@@ -230,6 +230,16 @@ def _get_4bit_quantize_bounds(quant_type: str, device: torch.device):
     return midpoints, order  # NF4 order is identity (sorted); FP4 needs remap
 
 
+def _packed_as_storage(packed: torch.Tensor, quant_storage: torch.dtype) -> torch.Tensor:
+    """View packed 4-bit bytes as quant_storage, zero-padding to a whole storage element."""
+    packed = packed.view(-1)
+    if quant_storage != torch.uint8:
+        if rem := -packed.numel() % quant_storage.itemsize:
+            packed = torch.nn.functional.pad(packed, (0, rem))
+        packed = packed.view(quant_storage)
+    return packed.unsqueeze(1)
+
+
 @register_kernel("bitsandbytes::quantize_4bit", "default")
 def _(
     A: torch.Tensor, blocksize: int, quant_type: str, quant_storage: torch.dtype
@@ -253,10 +263,7 @@ def _(
     if quant_type != "nf4":
         q = order[q]
     q8 = q.to(torch.uint8)
-    packed = ((q8[::2] << 4) | q8[1::2]).unsqueeze(1)
-    if quant_storage != torch.uint8:
-        packed = packed.squeeze().view(quant_storage).unsqueeze(1)
-    return packed, absmax
+    return _packed_as_storage((q8[::2] << 4) | q8[1::2], quant_storage), absmax
 
 
 @_try_torch_compile(dynamic=False)

@@ -124,98 +124,106 @@ MAKE_BLOCKWISE8(ademamix, ADEMAMIX, half, fp16)
 MAKE_BLOCKWISE8(ademamix, ADEMAMIX, bnb_bfloat16, bf16)
 MAKE_BLOCKWISE8(ademamix, ADEMAMIX, float, fp32)
 
-void quantizeBlockwise_fp16(float* code, half* A, float* absmax, unsigned char* out, int blocksize, const int n) {
+void quantizeBlockwise_fp16(float* code, half* A, float* absmax, unsigned char* out, int blocksize, const int64_t n) {
     quantizeBlockwise<half, 0, General8bit>(code, A, absmax, out, nullptr, 0, blocksize, n);
 }
 
-void quantizeBlockwise_fp16_fp4(float* code, half* A, float* absmax, unsigned char* out, int blocksize, const int n) {
+void quantizeBlockwise_fp16_fp4(
+    float* code, half* A, float* absmax, unsigned char* out, int blocksize, const int64_t n
+) {
     quantizeBlockwise<half, 0, FP4>(nullptr, A, absmax, out, nullptr, 0, blocksize, n);
 }
 
-void quantizeBlockwise_fp16_nf4(float* code, half* A, float* absmax, unsigned char* out, int blocksize, const int n) {
+void quantizeBlockwise_fp16_nf4(
+    float* code, half* A, float* absmax, unsigned char* out, int blocksize, const int64_t n
+) {
     quantizeBlockwise<half, 0, NF4>(nullptr, A, absmax, out, nullptr, 0, blocksize, n);
 }
 
 void quantizeBlockwise_bf16(
-    float* code, bnb_bfloat16* A, float* absmax, unsigned char* out, int blocksize, const int n
+    float* code, bnb_bfloat16* A, float* absmax, unsigned char* out, int blocksize, const int64_t n
 ) {
     quantizeBlockwise<bnb_bfloat16, 0, General8bit>(code, A, absmax, out, nullptr, 0, blocksize, n);
 }
 
 void quantizeBlockwise_bf16_fp4(
-    float* code, bnb_bfloat16* A, float* absmax, unsigned char* out, int blocksize, const int n
+    float* code, bnb_bfloat16* A, float* absmax, unsigned char* out, int blocksize, const int64_t n
 ) {
     quantizeBlockwise<bnb_bfloat16, 0, FP4>(nullptr, A, absmax, out, nullptr, 0, blocksize, n);
 }
 
 void quantizeBlockwise_bf16_nf4(
-    float* code, bnb_bfloat16* A, float* absmax, unsigned char* out, int blocksize, const int n
+    float* code, bnb_bfloat16* A, float* absmax, unsigned char* out, int blocksize, const int64_t n
 ) {
     quantizeBlockwise<bnb_bfloat16, 0, NF4>(nullptr, A, absmax, out, nullptr, 0, blocksize, n);
 }
 
-void quantizeBlockwise_fp32(float* code, float* A, float* absmax, unsigned char* out, int blocksize, const int n) {
+void quantizeBlockwise_fp32(float* code, float* A, float* absmax, unsigned char* out, int blocksize, const int64_t n) {
     quantizeBlockwise<float, 0, General8bit>(code, A, absmax, out, nullptr, 0, blocksize, n);
 }
 
-void quantizeBlockwise_fp32_fp4(float* code, float* A, float* absmax, unsigned char* out, int blocksize, const int n) {
+void quantizeBlockwise_fp32_fp4(
+    float* code, float* A, float* absmax, unsigned char* out, int blocksize, const int64_t n
+) {
     quantizeBlockwise<float, 0, FP4>(nullptr, A, absmax, out, nullptr, 0, blocksize, n);
 }
 
-void quantizeBlockwise_fp32_nf4(float* code, float* A, float* absmax, unsigned char* out, int blocksize, const int n) {
+void quantizeBlockwise_fp32_nf4(
+    float* code, float* A, float* absmax, unsigned char* out, int blocksize, const int64_t n
+) {
     quantizeBlockwise<float, 0, NF4>(nullptr, A, absmax, out, nullptr, 0, blocksize, n);
 }
 
 void dequantizeBlockwise_fp16(
-    float* code, unsigned char* A, float* absmax, half* out, int blocksize, const int n, cudaStream_t stream
+    float* code, unsigned char* A, float* absmax, half* out, int blocksize, const int64_t n, cudaStream_t stream
 ) {
     dequantizeBlockwise<half, General8bit>(code, A, absmax, out, blocksize, n, stream);
 }
 
 void dequantizeBlockwise_fp16_fp4(
-    float* code, unsigned char* A, float* absmax, half* out, int blocksize, const int n, cudaStream_t stream
+    float* code, unsigned char* A, float* absmax, half* out, int blocksize, const int64_t n, cudaStream_t stream
 ) {
     dequantizeBlockwise<half, FP4>(nullptr, A, absmax, out, blocksize, n, stream);
 }
 
 void dequantizeBlockwise_fp16_nf4(
-    float* code, unsigned char* A, float* absmax, half* out, int blocksize, const int n, cudaStream_t stream
+    float* code, unsigned char* A, float* absmax, half* out, int blocksize, const int64_t n, cudaStream_t stream
 ) {
     dequantizeBlockwise<half, NF4>(nullptr, A, absmax, out, blocksize, n, stream);
 }
 
 void dequantizeBlockwise_fp32(
-    float* code, unsigned char* A, float* absmax, float* out, int blocksize, const int n, cudaStream_t stream
+    float* code, unsigned char* A, float* absmax, float* out, int blocksize, const int64_t n, cudaStream_t stream
 ) {
     dequantizeBlockwise<float, General8bit>(code, A, absmax, out, blocksize, n, stream);
 }
 
 void dequantizeBlockwise_fp32_fp4(
-    float* code, unsigned char* A, float* absmax, float* out, int blocksize, const int n, cudaStream_t stream
+    float* code, unsigned char* A, float* absmax, float* out, int blocksize, const int64_t n, cudaStream_t stream
 ) {
     dequantizeBlockwise<float, FP4>(nullptr, A, absmax, out, blocksize, n, stream);
 }
 
 void dequantizeBlockwise_fp32_nf4(
-    float* code, unsigned char* A, float* absmax, float* out, int blocksize, const int n, cudaStream_t stream
+    float* code, unsigned char* A, float* absmax, float* out, int blocksize, const int64_t n, cudaStream_t stream
 ) {
     dequantizeBlockwise<float, NF4>(nullptr, A, absmax, out, blocksize, n, stream);
 }
 
 void dequantizeBlockwise_bf16(
-    float* code, unsigned char* A, float* absmax, bnb_bfloat16* out, int blocksize, const int n, cudaStream_t stream
+    float* code, unsigned char* A, float* absmax, bnb_bfloat16* out, int blocksize, const int64_t n, cudaStream_t stream
 ) {
     dequantizeBlockwise<bnb_bfloat16, General8bit>(code, A, absmax, out, blocksize, n, stream);
 }
 
 void dequantizeBlockwise_bf16_fp4(
-    float* code, unsigned char* A, float* absmax, bnb_bfloat16* out, int blocksize, const int n, cudaStream_t stream
+    float* code, unsigned char* A, float* absmax, bnb_bfloat16* out, int blocksize, const int64_t n, cudaStream_t stream
 ) {
     dequantizeBlockwise<bnb_bfloat16, FP4>(nullptr, A, absmax, out, blocksize, n, stream);
 }
 
 void dequantizeBlockwise_bf16_nf4(
-    float* code, unsigned char* A, float* absmax, bnb_bfloat16* out, int blocksize, const int n, cudaStream_t stream
+    float* code, unsigned char* A, float* absmax, bnb_bfloat16* out, int blocksize, const int64_t n, cudaStream_t stream
 ) {
     dequantizeBlockwise<bnb_bfloat16, NF4>(nullptr, A, absmax, out, blocksize, n, stream);
 }
@@ -361,30 +369,36 @@ void cdequantize_blockwise_fp16_nf4(
     dequantizeBlockwise_fp16_nf4(code, A, absmax, out, blocksize, n, stream);
 }
 
-void cquantize_blockwise_fp16(float* code, half* A, float* absmax, unsigned char* out, int blocksize, const int n) {
+void cquantize_blockwise_fp16(float* code, half* A, float* absmax, unsigned char* out, int blocksize, const int64_t n) {
     quantizeBlockwise_fp16(code, A, absmax, out, blocksize, n);
 }
 
-void cquantize_blockwise_fp16_fp4(float* code, half* A, float* absmax, unsigned char* out, int blocksize, const int n) {
+void cquantize_blockwise_fp16_fp4(
+    float* code, half* A, float* absmax, unsigned char* out, int blocksize, const int64_t n
+) {
     quantizeBlockwise_fp16_fp4(code, A, absmax, out, blocksize, n);
 }
 
-void cquantize_blockwise_fp16_nf4(float* code, half* A, float* absmax, unsigned char* out, int blocksize, const int n) {
+void cquantize_blockwise_fp16_nf4(
+    float* code, half* A, float* absmax, unsigned char* out, int blocksize, const int64_t n
+) {
     quantizeBlockwise_fp16_nf4(code, A, absmax, out, blocksize, n);
 }
 
-void cquantize_blockwise_fp32(float* code, float* A, float* absmax, unsigned char* out, int blocksize, const int n) {
+void cquantize_blockwise_fp32(
+    float* code, float* A, float* absmax, unsigned char* out, int blocksize, const int64_t n
+) {
     quantizeBlockwise_fp32(code, A, absmax, out, blocksize, n);
 }
 
 void cquantize_blockwise_fp32_fp4(
-    float* code, float* A, float* absmax, unsigned char* out, int blocksize, const int n
+    float* code, float* A, float* absmax, unsigned char* out, int blocksize, const int64_t n
 ) {
     quantizeBlockwise_fp32_fp4(code, A, absmax, out, blocksize, n);
 }
 
 void cquantize_blockwise_fp32_nf4(
-    float* code, float* A, float* absmax, unsigned char* out, int blocksize, const int n
+    float* code, float* A, float* absmax, unsigned char* out, int blocksize, const int64_t n
 ) {
     quantizeBlockwise_fp32_nf4(code, A, absmax, out, blocksize, n);
 }
@@ -408,19 +422,19 @@ void cdequantize_blockwise_fp32_nf4(
 }
 
 void cquantize_blockwise_bf16(
-    float* code, bnb_bfloat16* A, float* absmax, unsigned char* out, int blocksize, const int n
+    float* code, bnb_bfloat16* A, float* absmax, unsigned char* out, int blocksize, const int64_t n
 ) {
     quantizeBlockwise_bf16(code, A, absmax, out, blocksize, n);
 }
 
 void cquantize_blockwise_bf16_fp4(
-    float* code, bnb_bfloat16* A, float* absmax, unsigned char* out, int blocksize, const int n
+    float* code, bnb_bfloat16* A, float* absmax, unsigned char* out, int blocksize, const int64_t n
 ) {
     quantizeBlockwise_bf16_fp4(code, A, absmax, out, blocksize, n);
 }
 
 void cquantize_blockwise_bf16_nf4(
-    float* code, bnb_bfloat16* A, float* absmax, unsigned char* out, int blocksize, const int n
+    float* code, bnb_bfloat16* A, float* absmax, unsigned char* out, int blocksize, const int64_t n
 ) {
     quantizeBlockwise_bf16_nf4(code, A, absmax, out, blocksize, n);
 }
@@ -442,6 +456,23 @@ void cdequantize_blockwise_bf16_nf4(
 ) {
     dequantizeBlockwise_bf16_nf4(code, A, absmax, out, blocksize, n, stream);
 }
+
+#define MAKE_CDEQUANTIZE_BLOCKWISE_I64(fname, T)                                                                       \
+    void cdequantize_blockwise_##fname##_i64(                                                                          \
+        float* code, unsigned char* A, float* absmax, T* out, int blocksize, const int64_t n, cudaStream_t stream      \
+    ) {                                                                                                                \
+        dequantizeBlockwise_##fname(code, A, absmax, out, blocksize, n, stream);                                       \
+    }
+
+MAKE_CDEQUANTIZE_BLOCKWISE_I64(fp16, half)
+MAKE_CDEQUANTIZE_BLOCKWISE_I64(fp16_fp4, half)
+MAKE_CDEQUANTIZE_BLOCKWISE_I64(fp16_nf4, half)
+MAKE_CDEQUANTIZE_BLOCKWISE_I64(bf16, bnb_bfloat16)
+MAKE_CDEQUANTIZE_BLOCKWISE_I64(bf16_fp4, bnb_bfloat16)
+MAKE_CDEQUANTIZE_BLOCKWISE_I64(bf16_nf4, bnb_bfloat16)
+MAKE_CDEQUANTIZE_BLOCKWISE_I64(fp32, float)
+MAKE_CDEQUANTIZE_BLOCKWISE_I64(fp32_fp4, float)
+MAKE_CDEQUANTIZE_BLOCKWISE_I64(fp32_nf4, float)
 
 #define MAKE_CFUNC32(name, gtype, gbits)                                                                               \
     void c##name##32bit_grad_##gbits(                                                                                  \
