@@ -5,7 +5,7 @@ from typing import Literal, Optional
 import torch
 
 import bitsandbytes.functional as F
-from bitsandbytes.optim.optimizer import _PAGED_DEVICE_TYPES, Optimizer2State
+from bitsandbytes.optim.optimizer import _PAGED_DEVICE_TYPES, Optimizer2State, _to_local, _unwrap_param_and_grad
 
 
 class _ReferenceAdEMAMix(torch.optim.Optimizer):
@@ -153,21 +153,22 @@ class AdEMAMix(Optimizer2State):
         if p.numel() < config["min_8bit_size"]:
             dtype = torch.float32
 
+        p_local = _to_local(p)
         state = self.state[p]
         state["step"] = 0
 
         if dtype == torch.uint8:
             if "dynamic" not in self.name2qmap:
                 self.fill_qmap()
-            self.name2qmap["dynamic"] = state["qmap1"] = self.name2qmap["dynamic"].to(p.device)
-            self.name2qmap["udynamic"] = state["qmap2"] = self.name2qmap["udynamic"].to(p.device)
+            self.name2qmap["dynamic"] = state["qmap1"] = self.name2qmap["dynamic"].to(p_local.device)
+            self.name2qmap["udynamic"] = state["qmap2"] = self.name2qmap["udynamic"].to(p_local.device)
 
             blocksize = 256
-            n = p.numel()
+            n = p_local.numel()
             blocks = (n // blocksize) + bool(n % blocksize)
 
-            state["absmax1"] = torch.zeros((2, blocks), dtype=torch.float32, device=p.device)
-            state["absmax2"] = torch.zeros((blocks,), dtype=torch.float32, device=p.device)
+            state["absmax1"] = torch.zeros((2, blocks), dtype=torch.float32, device=p_local.device)
+            state["absmax2"] = torch.zeros((blocks,), dtype=torch.float32, device=p_local.device)
 
         state["state1"] = self._get_state_double_buffer(p, dtype=dtype)
         state["state2"] = self.get_state_buffer(p, dtype=dtype)
@@ -181,14 +182,13 @@ class AdEMAMix(Optimizer2State):
             super().update_step(group, p, gindex, pindex)
             return
 
-        # Ensure contiguous memory layout
-        p.data = p.data.contiguous()
-        p.grad = p.grad.contiguous()
+        # Ensure contiguous memory layout and unwrap DTensor shards
+        p_local, p_update, grad = _unwrap_param_and_grad(p)
 
         state = self.state[p]
-        grad = p.grad
-
         state["step"] += 1
+        if p_update.numel() == 0:
+            return
         step = state["step"]
 
         beta1, beta2, beta3 = config["betas"]
@@ -218,7 +218,7 @@ class AdEMAMix(Optimizer2State):
             F.optimizer_update_32bit(
                 self.optimizer_name,
                 grad,
-                p,
+                p_update,
                 state["state1"],
                 beta1,
                 config["eps"],
@@ -238,7 +238,7 @@ class AdEMAMix(Optimizer2State):
             F.optimizer_update_8bit_blockwise(
                 self.optimizer_name,
                 grad,
-                p,
+                p_update,
                 state["state1"],
                 state["state2"],
                 config["betas"][0],
@@ -257,11 +257,15 @@ class AdEMAMix(Optimizer2State):
                 skip_zeros=config["skip_zeros"],
             )
 
+        if p_update is not p_local:
+            p_local.copy_(p_update)
+
     def _get_state_double_buffer(self, p, dtype=torch.float32):
-        if p.device.type not in _PAGED_DEVICE_TYPES or not self.is_paged or p.numel() < 1e5:
-            return torch.zeros((2, *p.size()), dtype=dtype, device=p.device)
+        p_local = _to_local(p)
+        if p_local.device.type not in _PAGED_DEVICE_TYPES or not self.is_paged or p_local.numel() < 1e5:
+            return torch.zeros((2, *p_local.size()), dtype=dtype, device=p_local.device)
         else:
-            buff = F.get_paged(*(2, *p.size()), dtype=dtype, device=p.device)
+            buff = F.get_paged(*(2, *p_local.size()), dtype=dtype, device=p_local.device)
             F.fill(buff, 0)
             self.page_mng.paged_tensors.append(buff)
             return buff

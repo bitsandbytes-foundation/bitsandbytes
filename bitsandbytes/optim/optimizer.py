@@ -11,6 +11,11 @@ import warnings
 
 import torch
 
+try:
+    from torch.distributed.tensor import DTensor
+except ImportError:
+    DTensor = None
+
 import bitsandbytes.functional as F
 from bitsandbytes.utils import sync_gpu
 
@@ -19,6 +24,48 @@ logger = logging.getLogger(__name__)
 
 # Device types whose native library provides managed (paged) memory allocation.
 _PAGED_DEVICE_TYPES = ("cuda", "xpu")
+
+
+def _is_dtensor(tensor: torch.Tensor) -> bool:
+    return DTensor is not None and isinstance(tensor, DTensor)
+
+
+def _to_local(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.to_local() if _is_dtensor(tensor) else tensor
+
+
+def _unwrap_param_and_grad(p: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return plain contiguous local tensors ``(p_local, p_update, grad)`` for an optimizer step.
+
+    For plain tensors, normalizes contiguity on ``p.data`` and ``p.grad`` in place.
+    For DTensors (e.g. under FSDP2), unwraps to the local shard without replacing ``p.data`` or
+    ``p.grad``. If ``p_local`` is non-contiguous, ``p_update`` is a contiguous copy that the
+    caller writes back via ``p_local.copy_(p_update)`` after the update.
+    """
+    p_is_dtensor = _is_dtensor(p)
+    grad_is_dtensor = _is_dtensor(p.grad)
+
+    if p_is_dtensor:
+        p_local = p.to_local()
+        p_update = p_local.contiguous()
+    else:
+        p.data = p.data.contiguous()
+        p_local = p
+        p_update = p
+
+    if grad_is_dtensor:
+        grad = p.grad.to_local().contiguous()
+    else:
+        p.grad = p.grad.contiguous()
+        grad = p.grad
+
+    if (p_is_dtensor or grad_is_dtensor) and grad.numel() != p_update.numel():
+        raise ValueError(
+            f"Local parameter shard ({p_update.numel()} elements) and gradient ({grad.numel()} elements) "
+            "must have the same number of elements."
+        )
+
+    return p_local, p_update, grad
 
 
 class MockArgs:
@@ -376,22 +423,23 @@ class Optimizer8bit(torch.optim.Optimizer):
         raise NotImplementedError("The update_step method needs to be overridden")
 
     def get_state_buffer(self, p, dtype=torch.float32):
-        if p.device.type not in _PAGED_DEVICE_TYPES:
+        p_local = _to_local(p)
+        if p_local.device.type not in _PAGED_DEVICE_TYPES:
             # Paged (unified-memory) state buffers need the CUDA/ROCm or XPU native
             # library. Other devices (cpu, mps, ...) fall back to a regular tensor.
             if self.is_paged and not getattr(self, "_paged_fallback_warned", False):
                 warnings.warn(
-                    f"Paged optimizers are not supported on {p.device.type} devices. "
+                    f"Paged optimizers are not supported on {p_local.device.type} devices. "
                     "Falling back to non-paged optimizer behavior.",
                     stacklevel=2,
                 )
                 self._paged_fallback_warned = True
-            return torch.zeros_like(p, dtype=dtype, device=p.device)
-        if not self.is_paged or p.numel() < 1e5:
-            return torch.zeros_like(p, dtype=dtype, device=p.device)
+            return torch.zeros(p_local.shape, dtype=dtype, device=p_local.device)
+        if not self.is_paged or p_local.numel() < 1e5:
+            return torch.zeros(p_local.shape, dtype=dtype, device=p_local.device)
         else:
             # > 1 MB
-            buff = F.get_paged(*p.shape, dtype=dtype, device=p.device)
+            buff = F.get_paged(*p_local.shape, dtype=dtype, device=p_local.device)
             F.fill(buff, 0)
             self.page_mng.paged_tensors.append(buff)
             return buff
@@ -509,6 +557,7 @@ class Optimizer2State(Optimizer8bit):
         if p.numel() < config["min_8bit_size"]:
             dtype = torch.float32
 
+        p_local = _to_local(p)
         state = self.state[p]
         state["step"] = 0
 
@@ -519,8 +568,8 @@ class Optimizer2State(Optimizer8bit):
             if state["step"] == 0:
                 if "dynamic" not in self.name2qmap:
                     self.fill_qmap()
-                self.name2qmap["dynamic"] = self.name2qmap["dynamic"].to(p.device)
-                self.name2qmap["udynamic"] = self.name2qmap["udynamic"].to(p.device)
+                self.name2qmap["dynamic"] = self.name2qmap["dynamic"].to(p_local.device)
+                self.name2qmap["udynamic"] = self.name2qmap["udynamic"].to(p_local.device)
 
             state["state1"] = self.get_state_buffer(p, dtype=torch.uint8)
             state["qmap1"] = self.name2qmap["dynamic"]
@@ -529,34 +578,33 @@ class Optimizer2State(Optimizer8bit):
             state["qmap2"] = self.name2qmap["udynamic"]
 
             blocksize = 256
-            n = p.numel()
+            n = p_local.numel()
             blocks = (n // blocksize) + bool(n % blocksize)
 
-            state["absmax1"] = torch.zeros((blocks,), dtype=torch.float32, device=p.device)
-            state["absmax2"] = torch.zeros((blocks,), dtype=torch.float32, device=p.device)
+            state["absmax1"] = torch.zeros((blocks,), dtype=torch.float32, device=p_local.device)
+            state["absmax2"] = torch.zeros((blocks,), dtype=torch.float32, device=p_local.device)
 
         if config["max_unorm"] > 0.0:
-            state["unorm_vec"] = torch.zeros((1,), device=p.device)
+            state["unorm_vec"] = torch.zeros((1,), device=p_local.device)
 
     @torch.no_grad()
     def update_step(self, group, p, gindex, pindex):
-        # avoid update error from non-contiguous memory layout
-        p.data = p.data.contiguous()
-        p.grad = p.grad.contiguous()
+        # avoid update error from non-contiguous memory layout and unwrap DTensor shards
+        p_local, p_update, grad = _unwrap_param_and_grad(p)
 
         state = self.state[p]
-        grad = p.grad
-
         config = self.get_config(gindex, pindex, group)
 
         state["step"] += 1
+        if p_update.numel() == 0:
+            return
         step = state["step"]
 
         if state["state1"].dtype == torch.float:
             F.optimizer_update_32bit(
                 self.optimizer_name,
                 grad,
-                p,
+                p_update,
                 state["state1"],
                 config["betas"][0],
                 config["eps"],
@@ -577,7 +625,7 @@ class Optimizer2State(Optimizer8bit):
             F.optimizer_update_8bit_blockwise(
                 self.optimizer_name,
                 grad,
-                p,
+                p_update,
                 state["state1"],
                 state["state2"],
                 config["betas"][0],
@@ -595,6 +643,9 @@ class Optimizer2State(Optimizer8bit):
                 gnorm_scale=1.0,
                 skip_zeros=config["skip_zeros"],
             )
+
+        if p_update is not p_local:
+            p_local.copy_(p_update)
 
 
 class Optimizer1State(Optimizer8bit):
@@ -681,6 +732,7 @@ class Optimizer1State(Optimizer8bit):
         if p.numel() < config["min_8bit_size"]:
             dtype = torch.float32
 
+        p_local = _to_local(p)
         state = self.state[p]
         state["step"] = 0
 
@@ -690,39 +742,38 @@ class Optimizer1State(Optimizer8bit):
             if state["step"] == 0:
                 if "dynamic" not in self.name2qmap:
                     self.fill_qmap()
-                self.name2qmap["dynamic"] = self.name2qmap["dynamic"].to(p.device)
+                self.name2qmap["dynamic"] = self.name2qmap["dynamic"].to(p_local.device)
 
             state["state1"] = self.get_state_buffer(p, dtype=torch.uint8)
             state["qmap1"] = self.name2qmap["dynamic"]
 
             blocksize = 256
-            n = p.numel()
+            n = p_local.numel()
             blocks = (n // blocksize) + bool(n % blocksize)
 
-            state["absmax1"] = torch.zeros((blocks,), dtype=torch.float32, device=p.device)
+            state["absmax1"] = torch.zeros((blocks,), dtype=torch.float32, device=p_local.device)
 
         if config["max_unorm"] > 0.0:
-            state["unorm_vec"] = torch.zeros((1,), device=p.device)
+            state["unorm_vec"] = torch.zeros((1,), device=p_local.device)
 
     @torch.no_grad()
     def update_step(self, group, p, gindex, pindex):
-        # avoid update error from non-contiguous memory layout
-        p.data = p.data.contiguous()
-        p.grad = p.grad.contiguous()
+        # avoid update error from non-contiguous memory layout and unwrap DTensor shards
+        p_local, p_update, grad = _unwrap_param_and_grad(p)
 
         state = self.state[p]
-        grad = p.grad
-
         config = self.get_config(gindex, pindex, group)
 
         state["step"] += 1
+        if p_update.numel() == 0:
+            return
         step = state["step"]
 
         if state["state1"].dtype == torch.float:
             F.optimizer_update_32bit(
                 self.optimizer_name,
                 grad,
-                p,
+                p_update,
                 state["state1"],
                 config["betas"][0],
                 config["eps"],
@@ -743,7 +794,7 @@ class Optimizer1State(Optimizer8bit):
             F.optimizer_update_8bit_blockwise(
                 self.optimizer_name,
                 grad,
-                p,
+                p_update,
                 state["state1"],
                 None,
                 config["betas"][0],
@@ -761,3 +812,6 @@ class Optimizer1State(Optimizer8bit):
                 gnorm_scale=1.0,
                 skip_zeros=config["skip_zeros"],
             )
+
+        if p_update is not p_local:
+            p_local.copy_(p_update)

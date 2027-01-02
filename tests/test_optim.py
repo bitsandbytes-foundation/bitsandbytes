@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import io
 import sys
 import time
@@ -886,3 +887,301 @@ def test_adagrad8bit_rejects_non_8_optim_bits():
         bnb.optim.Adagrad8bit(p, optim_bits=32)
     # default (optim_bits=8) still constructs
     bnb.optim.Adagrad8bit(p)
+
+
+@contextmanager
+def _temp_process_group(backend: str, world_size: int = 1):
+    import torch.distributed as dist
+
+    if not dist.is_available():
+        pytest.skip("torch.distributed is not available")
+    store = dist.HashStore()
+    dist.init_process_group(backend=backend, store=store, rank=0, world_size=world_size)
+    try:
+        yield
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+dtensor_optimizers = [
+    ("AdamW8bit", lambda p: bnb.optim.AdamW8bit(p, lr=1e-3, weight_decay=1e-2)),
+    ("AdamW32bit", lambda p: bnb.optim.AdamW32bit(p, lr=1e-3, weight_decay=1e-2)),
+    ("PagedAdamW8bit", lambda p: bnb.optim.PagedAdamW8bit(p, lr=1e-3, weight_decay=1e-2)),
+    ("SGD8bit", lambda p: bnb.optim.SGD8bit(p, lr=1e-2, momentum=0.9, weight_decay=1e-2)),
+    ("Lion8bit", lambda p: bnb.optim.Lion8bit(p, lr=1e-4, weight_decay=1e-2)),
+    ("RMSprop8bit", lambda p: bnb.optim.RMSprop8bit(p, lr=1e-3)),
+    ("Adagrad8bit", lambda p: bnb.optim.Adagrad8bit(p, lr=1e-2)),
+    ("AdEMAMix8bit", lambda p: bnb.optim.AdEMAMix8bit(p, lr=1e-3)),
+    ("AdEMAMix8bit_scheduled", lambda p: bnb.optim.AdEMAMix8bit(p, lr=1e-3, t_alpha=10, t_beta3=10)),
+    ("PagedAdEMAMix8bit", lambda p: bnb.optim.PagedAdEMAMix8bit(p, lr=1e-3, t_alpha=10, t_beta3=10)),
+    ("LAMB32bit", lambda p: bnb.optim.LAMB32bit(p, lr=1e-3)),
+    ("LARS32bit", lambda p: bnb.optim.LARS32bit(p, lr=1e-2, momentum=0.9)),
+]
+
+
+@pytest.mark.parametrize(
+    "optim_name,optim_factory",
+    dtensor_optimizers,
+    ids=[x[0] for x in dtensor_optimizers],
+)
+@pytest.mark.parametrize("device", get_available_devices(), ids=id_formatter("device"))
+def test_optimizer_dtensor_sharded_parity(optim_name, optim_factory, device):
+    """Sharded DTensor parameters must produce bit-identical updates to plain tensors (#1633)."""
+    if device == "mps":
+        pytest.skip("DTensor optimizers are not tested on MPS")
+    if optim_name.startswith("Paged") and (device not in ("cuda", "xpu") or sys.platform == "win32"):
+        pytest.skip(f"Paged optimizers are not meaningful on {device}/{sys.platform}")
+
+    from torch.distributed.device_mesh import DeviceMesh
+    from torch.distributed.tensor import DTensor, Shard
+
+    # Use >1e5 local elements for Paged* optimizers so F.get_paged(*p_local.shape, ...) is exercised.
+    local_shape = (512, 256) if optim_name.startswith("Paged") else (32, 128)
+    expected_s1_shape = (2, *local_shape) if "AdEMAMix" in optim_name else local_shape
+
+    with _temp_process_group(backend="fake", world_size=2):
+        mesh = DeviceMesh(device, [0, 1])
+
+        base = torch.randn(local_shape, device=device, dtype=torch.float32) * 0.1
+        p_ref = torch.nn.Parameter(base.clone())
+        p_dt = torch.nn.Parameter(DTensor.from_local(base.clone(), mesh, [Shard(0)], run_check=False))
+
+        opt_ref = optim_factory([p_ref])
+        opt_dt = optim_factory([p_dt])
+
+        for _ in range(5):
+            g_local = torch.randn(local_shape, device=device, dtype=torch.float32) * 0.01
+            p_ref.grad = g_local.clone()
+            p_dt.grad = DTensor.from_local(g_local.clone(), mesh, [Shard(0)], run_check=False)
+
+            opt_ref.step()
+            opt_dt.step()
+
+        assert isinstance(p_dt, DTensor), "Optimizer step must preserve DTensor parameter wrapper"
+        state_dt = opt_dt.state[p_dt]
+        assert not isinstance(state_dt["state1"], DTensor)
+        assert state_dt["state1"].shape == expected_s1_shape
+        if "absmax1" in state_dt:
+            expected_blocks = (base.numel() // 256) + bool(base.numel() % 256)
+            expected_absmax_shape = (2, expected_blocks) if "AdEMAMix" in optim_name else (expected_blocks,)
+            assert state_dt["absmax1"].shape == expected_absmax_shape
+        if optim_name.startswith("Paged"):
+            assert getattr(state_dt["state1"], "is_paged", False)
+
+        torch.testing.assert_close(p_dt.to_local(), p_ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("device", get_available_devices(), ids=id_formatter("device"))
+def test_optimizer_dtensor_edge_cases(device):
+    """Test uneven sharding, empty shards, non-contiguous shards, state_dict, and grad validation."""
+    if device == "mps":
+        pytest.skip("DTensor optimizers are not tested on MPS")
+
+    from torch.distributed.device_mesh import DeviceMesh
+    from torch.distributed.tensor import DTensor, Replicate, Shard
+
+    with _temp_process_group(backend="fake", world_size=2):
+        mesh = DeviceMesh(device, [0, 1])
+
+        # 1. Reduced-precision (bf16/fp16) DTensor weights and gradients match plain tensors bit-for-bit.
+        for gtype in (torch.bfloat16, torch.float16):
+            for factory in (
+                lambda p: bnb.optim.AdamW8bit(p, lr=1e-3, weight_decay=1e-2),
+                lambda p: bnb.optim.SGD8bit(p, lr=1e-2, momentum=0.9),
+                lambda p: bnb.optim.AdEMAMix8bit(p, lr=1e-3, t_alpha=10, t_beta3=10),
+            ):
+                base_lp = (torch.randn(32, 128, device=device) * 0.1).to(gtype)
+                p_lp = torch.nn.Parameter(DTensor.from_local(base_lp.clone(), mesh, [Shard(0)], run_check=False))
+                p_lp_ref = torch.nn.Parameter(base_lp.clone())
+                opt_lp = factory([p_lp])
+                opt_lp_ref = factory([p_lp_ref])
+                for _ in range(3):
+                    g_lp = (torch.randn(32, 128, device=device) * 0.01).to(gtype)
+                    p_lp.grad = DTensor.from_local(g_lp.clone(), mesh, [Shard(0)], run_check=False)
+                    p_lp_ref.grad = g_lp.clone()
+                    opt_lp.step()
+                    opt_lp_ref.step()
+                assert isinstance(p_lp, DTensor)
+                torch.testing.assert_close(p_lp.to_local(), p_lp_ref, rtol=0, atol=0)
+
+        # 2. 2D HSDP mesh (replicate, shard) with [Replicate(), Shard(0)] placement (as in #1633)
+        #    mixed with a plain nn.Parameter in the same optimizer.
+        hsdp_mesh = DeviceMesh(device, [[0, 1]])
+        hsdp_base = torch.randn(32, 128, device=device) * 0.1
+        plain_base = torch.randn(32, 128, device=device) * 0.1
+        p_hsdp = torch.nn.Parameter(
+            DTensor.from_local(hsdp_base.clone(), hsdp_mesh, [Replicate(), Shard(0)], run_check=False)
+        )
+        p_plain = torch.nn.Parameter(plain_base.clone())
+        p_hsdp_ref = torch.nn.Parameter(hsdp_base.clone())
+        p_plain_ref = torch.nn.Parameter(plain_base.clone())
+        opt_mixed = bnb.optim.AdamW8bit([p_hsdp, p_plain], lr=1e-3)
+        opt_mixed_ref = bnb.optim.AdamW8bit([p_hsdp_ref, p_plain_ref], lr=1e-3)
+        g_hsdp = torch.randn(32, 128, device=device) * 0.01
+        g_plain = torch.randn(32, 128, device=device) * 0.01
+        p_hsdp.grad = DTensor.from_local(g_hsdp.clone(), hsdp_mesh, [Replicate(), Shard(0)], run_check=False)
+        p_plain.grad = g_plain.clone()
+        p_hsdp_ref.grad = g_hsdp.clone()
+        p_plain_ref.grad = g_plain.clone()
+        opt_mixed.step()
+        opt_mixed_ref.step()
+        assert isinstance(p_hsdp, DTensor)
+        assert not isinstance(p_plain, DTensor)
+        torch.testing.assert_close(p_hsdp.to_local(), p_hsdp_ref, rtol=0, atol=0)
+        torch.testing.assert_close(p_plain, p_plain_ref, rtol=0, atol=0)
+
+        # 3. Uneven sharding crossing min_8bit_size: global (63, 128) = 8064 >= 4096,
+        #    local shard (31, 128) = 3968 < 4096 must still select uint8 for cross-rank consistency.
+        uneven_local = torch.randn(31, 128, device=device) * 0.1
+        p_uneven = torch.nn.Parameter(
+            DTensor.from_local(
+                uneven_local.clone(), mesh, [Shard(0)], run_check=False, shape=(63, 128), stride=(128, 1)
+            )
+        )
+        p_uneven_ref = torch.nn.Parameter(uneven_local.clone())
+        opt_uneven = bnb.optim.AdamW8bit([p_uneven], lr=1e-3, min_8bit_size=4096)
+        opt_uneven_ref = bnb.optim.AdamW8bit([p_uneven_ref], lr=1e-3, min_8bit_size=0)
+        g_uneven = torch.randn(31, 128, device=device) * 0.01
+        p_uneven.grad = DTensor.from_local(
+            g_uneven.clone(), mesh, [Shard(0)], run_check=False, shape=(63, 128), stride=(128, 1)
+        )
+        p_uneven_ref.grad = g_uneven.clone()
+        opt_uneven.step()
+        opt_uneven_ref.step()
+        assert opt_uneven.state[p_uneven]["state1"].dtype == torch.uint8
+        assert opt_uneven.state[p_uneven]["state1"].shape == (31, 128)
+        assert opt_uneven.state[p_uneven]["absmax1"].shape == ((31 * 128 // 256) + 1,)
+        torch.testing.assert_close(p_uneven.to_local(), p_uneven_ref, rtol=0, atol=0)
+
+        # 4. Empty local shard (e.g. rank >= dim0 under uneven FSDP2 sharding) must not crash.
+        for factory in (
+            lambda p: bnb.optim.AdamW8bit(p, lr=1e-3, min_8bit_size=0),
+            lambda p: bnb.optim.AdamW32bit(p, lr=1e-3),
+            lambda p: bnb.optim.SGD8bit(p, lr=1e-2, momentum=0.9, min_8bit_size=0),
+            lambda p: bnb.optim.AdEMAMix8bit(p, lr=1e-3, t_alpha=10, t_beta3=10, min_8bit_size=0),
+        ):
+            p_empty = torch.nn.Parameter(
+                DTensor.from_local(
+                    torch.empty(0, 128, device=device),
+                    mesh,
+                    [Shard(0)],
+                    run_check=False,
+                    shape=(1, 128),
+                    stride=(128, 1),
+                )
+            )
+            p_empty.grad = DTensor.from_local(
+                torch.empty(0, 128, device=device),
+                mesh,
+                [Shard(0)],
+                run_check=False,
+                shape=(1, 128),
+                stride=(128, 1),
+            )
+            opt_empty = factory([p_empty])
+            opt_empty.step()
+            opt_empty.step()
+            assert opt_empty.state[p_empty]["step"] == 2
+            assert isinstance(p_empty, DTensor)
+
+        # 5. Non-contiguous local shard must write back updates while preserving DTensor.
+        for factory in (
+            lambda p: bnb.optim.AdamW8bit(p, lr=1e-3),
+            lambda p: bnb.optim.SGD8bit(p, lr=1e-2, momentum=0.9),
+            lambda p: bnb.optim.AdEMAMix8bit(p, lr=1e-3, t_alpha=10, t_beta3=10),
+        ):
+            nc_base = torch.randn(128, 64, device=device).t()  # non-contiguous (64, 128)
+            assert not nc_base.is_contiguous()
+            p_nc = torch.nn.Parameter(DTensor.from_local(nc_base.clone(), mesh, [Shard(0)], run_check=False))
+            p_nc_ref = torch.nn.Parameter(nc_base.contiguous().clone())
+            opt_nc = factory([p_nc])
+            opt_nc_ref = factory([p_nc_ref])
+            g_nc = torch.randn(128, 64, device=device).t() * 0.01
+            p_nc.grad = DTensor.from_local(g_nc.clone(), mesh, [Shard(0)], run_check=False)
+            p_nc_ref.grad = g_nc.contiguous().clone()
+            opt_nc.step()
+            opt_nc_ref.step()
+            assert isinstance(p_nc, DTensor)
+            torch.testing.assert_close(p_nc.to_local(), p_nc_ref, rtol=0, atol=0)
+
+        # 6. state_dict / load_state_dict round-trip on DTensor parameter continues identically.
+        base = torch.randn(32, 128, device=device) * 0.1
+        p_sd = torch.nn.Parameter(DTensor.from_local(base.clone(), mesh, [Shard(0)], run_check=False))
+        p_cont = torch.nn.Parameter(DTensor.from_local(base.clone(), mesh, [Shard(0)], run_check=False))
+        opt_sd = bnb.optim.AdamW8bit([p_sd], lr=1e-3)
+        opt_cont = bnb.optim.AdamW8bit([p_cont], lr=1e-3)
+        for _ in range(3):
+            g = torch.randn(32, 128, device=device) * 0.01
+            p_sd.grad = DTensor.from_local(g.clone(), mesh, [Shard(0)], run_check=False)
+            p_cont.grad = DTensor.from_local(g.clone(), mesh, [Shard(0)], run_check=False)
+            opt_sd.step()
+            opt_cont.step()
+
+        buf = io.BytesIO()
+        torch.save(opt_sd.state_dict(), buf)
+        buf.seek(0)
+        opt_reloaded = bnb.optim.AdamW8bit([p_sd], lr=1e-3)
+        opt_reloaded.load_state_dict(torch.load(buf))
+        g_next = torch.randn(32, 128, device=device) * 0.01
+        p_sd.grad = DTensor.from_local(g_next.clone(), mesh, [Shard(0)], run_check=False)
+        p_cont.grad = DTensor.from_local(g_next.clone(), mesh, [Shard(0)], run_check=False)
+        opt_reloaded.step()
+        opt_cont.step()
+        torch.testing.assert_close(p_sd.to_local(), p_cont.to_local(), rtol=0, atol=0)
+
+        # 7. Mismatched plain global grad attached to a sharded DTensor parameter raises ValueError.
+        p_bad = torch.nn.Parameter(
+            DTensor.from_local(torch.randn(32, 128, device=device), mesh, [Shard(0)], run_check=False)
+        )
+        p_bad.grad = torch.randn(64, 128, device=device)  # plain global-sized grad (mismatch)
+        opt_bad = bnb.optim.AdamW8bit([p_bad], lr=1e-3)
+        with pytest.raises(ValueError, match="same number of elements"):
+            opt_bad.step()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="FSDP2 gloo/DeviceMesh test is skipped on Windows")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FSDP2 CUDA integration test requires CUDA")
+@pytest.mark.parametrize(
+    "optim_factory",
+    [
+        lambda p: bnb.optim.AdamW8bit(p, lr=1e-3),
+        lambda p: bnb.optim.PagedAdamW8bit(p, lr=1e-3),
+        lambda p: bnb.optim.Lion8bit(p, lr=1e-4),
+        lambda p: bnb.optim.AdEMAMix8bit(p, lr=1e-3, t_alpha=10, t_beta3=10),
+    ],
+    ids=["AdamW8bit", "PagedAdamW8bit", "Lion8bit", "AdEMAMix8bit_scheduled"],
+)
+def test_optimizer_fsdp2_fully_shard(optim_factory):
+    """End-to-end FSDP2 fully_shard + MixedPrecisionPolicy regression test (#1633)."""
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+    from torch.distributed.tensor import DTensor
+    import torch.nn as nn
+
+    torch.cuda.set_device(0)
+    with _temp_process_group(backend="gloo", world_size=1):
+        mesh = init_device_mesh("cuda", (1,))
+        model = nn.Sequential(
+            nn.Linear(256, 512),  # 131,072 elements -> exercises 8-bit & paged (>1e5) paths
+            nn.LayerNorm(512),  # 512 elements -> exercises 32-bit fallback (<min_8bit_size)
+            nn.Linear(512, 64),
+        ).cuda()
+        mp_policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16, cast_forward_inputs=True)
+        for child in model:
+            fully_shard(child, mesh=mesh, mp_policy=mp_policy)
+        fully_shard(model, mesh=mesh, mp_policy=mp_policy)
+
+        optimizer = optim_factory(model.parameters())
+        for _ in range(3):
+            x = torch.randn(4, 256, device="cuda", dtype=torch.bfloat16)
+            optimizer.zero_grad()
+            loss = model(x).float().sum()
+            loss.backward()
+            optimizer.step()
+            assert torch.isfinite(loss)
+
+        for p in model.parameters():
+            assert isinstance(p, DTensor)
+            assert not isinstance(optimizer.state[p]["state1"], DTensor)
+            assert optimizer.state[p]["step"] == 3
